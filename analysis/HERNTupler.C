@@ -424,8 +424,71 @@ void fillGepJESCalibJets(const TH2F* lut,
     }
 }
 
+// Passthrough of one GepOutputReader cell collection (WriteOutputTree::RetrieveCells branches
+// <key>_et/_offline_et/_sigma/_time/_isBad/_ID/_nFeb2sInOverflow, plus _eta/_phi/_sampling when
+// the GEP ntuple was made with --cell_coords). Needs a GEP ntuple from runConfig.py --cellsInfo 1.
+struct GepCellsPassthrough {
+    std::string key;
+    TTree* tree = nullptr;
+    int nFeb2sInOverflow = 0;
+    std::vector<float>* et        = new std::vector<float>();
+    std::vector<float>* offlineEt = new std::vector<float>();
+    std::vector<float>* sigma     = new std::vector<float>();
+    std::vector<float>* time      = new std::vector<float>();
+    std::vector<bool>*  isBad     = new std::vector<bool>();
+    std::vector<unsigned int>* id       = new std::vector<unsigned int>();
+    std::vector<float>* eta       = new std::vector<float>();
+    std::vector<float>* phi       = new std::vector<float>();
+    std::vector<unsigned int>* sampling = new std::vector<unsigned int>();
+    Long64_t nCellsTotal = 0;
+
+    GepCellsPassthrough(const std::string& cellKey, const char* treeName) : key(cellKey) {
+        tree = new TTree(treeName, Form("GEP ntuple %s per-cell passthrough", cellKey.c_str()));
+        tree->Branch("NFeb2sInOverflow", &nFeb2sInOverflow);
+        tree->Branch("Et",        &et);
+        tree->Branch("OfflineEt", &offlineEt);
+        tree->Branch("Sigma",     &sigma);
+        tree->Branch("Time",      &time);
+        tree->Branch("IsBad",     &isBad);
+        tree->Branch("ID",        &id);
+        tree->Branch("Eta",       &eta);
+        tree->Branch("Phi",       &phi);
+        tree->Branch("Sampling",  &sampling);
+    }
+
+    // Point a GEP tree at this collection; branches absent from the file leave their vectors empty
+    bool attach(TTree* gt) {
+        nFeb2sInOverflow = 0;
+        et->clear(); offlineEt->clear(); sigma->clear(); time->clear(); isBad->clear();
+        id->clear(); eta->clear(); phi->clear(); sampling->clear();
+        if (!gt->GetBranch((key + "_et").c_str())) return false;
+        auto read = [&](const char* suffix, auto ptr) {
+            const std::string name = key + suffix;
+            if (!gt->GetBranch(name.c_str())) return;
+            gt->SetBranchStatus(name.c_str(), 1);
+            gt->SetBranchAddress(name.c_str(), ptr);
+        };
+        read("_nFeb2sInOverflow", &nFeb2sInOverflow);
+        read("_et",         &et);
+        read("_offline_et", &offlineEt);
+        read("_sigma",      &sigma);
+        read("_time",       &time);
+        read("_isBad",      &isBad);
+        read("_ID",         &id);
+        read("_eta",        &eta);
+        read("_phi",        &phi);
+        read("_sampling",   &sampling);
+        return true;
+    }
+
+    void fill() {
+        nCellsTotal += et->size();
+        tree->Fill();
+    }
+};
+
 // Main function
-void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange, unsigned int algoVersion, unsigned int jzSlice = 3, bool specialJZ0Bool = false, std::string outputDirOverride = "", bool writeDatFiles = false, std::string specificDaodFile = "", std::string specificGepFile = "", std::string fileSuffix = "", bool trigGepPerfValidation = false, unsigned int pileup = 200) {
+void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange, unsigned int algoVersion, unsigned int jzSlice = 3, bool specialJZ0Bool = false, std::string outputDirOverride = "", bool writeDatFiles = false, std::string specificDaodFile = "", std::string specificGepFile = "", std::string fileSuffix = "", bool trigGepPerfValidation = false, unsigned int pileup = 200, bool writeCells = false) {
     //ServiceHandle<StoreGateSvc> inputMetaStore("StoreGateSvc/InputMetaDataStore","");
     // Setup file paths based on whether processing signal or background, and vbf production or ggF production
 
@@ -586,6 +649,13 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
         athenaJetTaggerLRJTree->Branch("SubjetEt",   &athLRJ_subjet_Et);
         athenaJetTaggerLRJTree->Branch("SubjetEta",  &athLRJ_subjet_eta);
         athenaJetTaggerLRJTree->Branch("SubjetPhi",  &athLRJ_subjet_phi);
+    }
+
+    // Per-cell passthrough of the GEP ntuple cell collections, only with writeCells
+    std::vector<GepCellsPassthrough*> cellsPassthroughs;
+    if (writeCells) {
+        cellsPassthroughs.push_back(new GepCellsPassthrough("GEPCells",     "gepCellsTree"));
+        cellsPassthroughs.push_back(new GepCellsPassthrough("OfflineCells", "offlineCellsTree"));
     }
 
     // Create TTrees - commented out trees that cannot be filled with DAOD information.
@@ -2391,6 +2461,12 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
             gt->SetBranchAddress("L1_gFexSRJetRoISim_et",  &gFexSRJSimEt);
             gt->SetBranchAddress("L1_gFexSRJetRoISim_eta", &gFexSRJSimEta);
             gt->SetBranchAddress("L1_gFexSRJetRoISim_phi", &gFexSRJSimPhi);
+        }
+
+        for (auto* cells : cellsPassthroughs) {
+            if (!cells->attach(gt))
+                std::cerr << "WARNING: GEP file has no " << cells->key << "_* branches; "
+                          << cells->tree->GetName() << " is empty for its events\n";
         }
 
         std::cout << "  Number of events: " << event.getEntries() << endl;
@@ -4627,6 +4703,7 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
             gFexMETNoiseCutSimTree->Fill();
             gFexMETRmsSimTree->Fill();
             jFexMETTree->Fill();
+            for (auto* cells : cellsPassthroughs) cells->fill();
         } // loop through events
         std::cout << "for jz: " << jzSlice << " these many events passed: " << passedEventsCounter << " out of: " << event.getEntries() << "\n";
         //std::cout << "leading not 0 truth: " << truthLeadingNot0 << " , PU leading not 0: " << puLeadingNot0 << "\n";
@@ -4736,6 +4813,12 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
     metTruthTree->Write("", TObject::kOverwrite);
     // metCoreAntiKt4EMTopoTree->Write("", TObject::kOverwrite);
     // metCoreAntiKt4EMPFlowTree->Write("", TObject::kOverwrite);
+    for (auto* cells : cellsPassthroughs) {
+        cells->tree->Write("", TObject::kOverwrite);
+        if (cells->nCellsTotal == 0)
+            std::cout << "WARNING: " << cells->tree->GetName() << " has no cells in any event; "
+                      << "was the GEP ntuple made with runConfig.py --cellsInfo 1?\n";
+    }
     if (nEventsWithoutAntiKt4TruthJets > 0) {
         std::cout << "WARNING: " << nEventsWithoutAntiKt4TruthJets
                   << " event(s) had no AntiKt4TruthJets in the DAOD; antiKt4TruthJetsTree is empty for them\n";
@@ -4817,15 +4900,17 @@ void HERNTupler(){
 // Entry point for single-file Condor jobs.
 // Called as: root -b -q 'HERNTupler.C+(signalBool, "signalString", algoVersion, jzSlice, specialJZ0, "outputDir", "daodFile", "gepFile", "fileSuffix", pileup)'
 // etaAltRange is derived automatically from algoVersion. pileup defaults to 200.
+// writeCells adds gepCellsTree/offlineCellsTree (set by submit_ntupler.py --write-cells only).
 void HERNTupler(bool signalBool, std::string signalString, unsigned int algoVersion,
                 unsigned int jzSlice, bool specialJZ0,
                 std::string outputDir, std::string daodFile, std::string gepFile,
-                std::string fileSuffix, unsigned int pileup = 200) {
+                std::string fileSuffix, unsigned int pileup = 200, bool writeCells = false) {
     unsigned int etaAltRange = eta_range_;  // 9.8 / 0.1, both versions
 
     nTupler(signalBool, signalString, etaAltRange, algoVersion,
             jzSlice, specialJZ0,
             outputDir, /*writeDatFiles=*/true,
-            daodFile, gepFile, fileSuffix, /*trigGepPerfValidation=*/false, /*pileup=*/pileup);
+            daodFile, gepFile, fileSuffix, /*trigGepPerfValidation=*/false, /*pileup=*/pileup,
+            /*writeCells=*/writeCells);
     gSystem->Exit(0);
 }

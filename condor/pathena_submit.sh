@@ -6,29 +6,29 @@
 # ============================================================
 # Global job configuration
 # ============================================================
-#VERSION="v1_HHbbbb_QCD_dijet_ZvvHbb"
-VERSION="v22_GEPHadronicReconstruction_gjTowers_PU200"
-ATHENA_TAG="Athena,main,latest"
+VERSION="v33_GEPHadronicReconstruction_gFEXSoftHardMET_PU200"
+ATHENA_TAG="Athena,25.0.71"
 
 # ============================================================
-# Pileup scenario: 200 or 140
+# Pileup scenario: 200, 140 or 0
 # The <mu> value is encoded in the reconstruction (r) tag of each dataset.
 # Every dataset string below uses ${RECO_TAG} in place of a hard-coded r-tag,
 # so switching PILEUP re-points all samples at the matching production.
-# The PU level is also baked into the output dataset name so <mu>=140 and
-# <mu>=200 productions never collide.
+# The PU level is also baked into the output dataset name so <mu>=0, <mu>=140
+# and <mu>=200 productions never collide.
 # ============================================================
-PILEUP=200   # 140 or 200
+PILEUP=200   # 0, 140 or 200
 case "${PILEUP}" in
     200) RECO_TAG="r16130" ;;
     140) RECO_TAG="r16129" ;;
-    *)   echo "ERROR: unsupported PILEUP=${PILEUP} (expected 140 or 200)" >&2; exit 1 ;;
+    0)   RECO_TAG="r16128" ;;
+    *)   echo "ERROR: unsupported PILEUP=${PILEUP} (expected 0, 140 or 200)" >&2; exit 1 ;;
 esac
 
 N_FILES_PER_JOB=5   # input files per grid job
 N_JOBS=""           # max jobs per dataset    (empty = no limit)
-N_FILES=1000         # max input files used    (empty = no limit; set e.g. N_FILES=5 for testing)
-MAX_N_FILES=1000    # cap when N_FILES is empty and rucio count succeeds
+N_FILES=2500         # max input files used    (empty = no limit; set e.g. N_FILES=5 for testing)
+MAX_N_FILES=2500    # cap when N_FILES is empty and rucio count succeeds
 MAX_EVENTS=""       # max events per job      (empty = all; useful for testing)
 
 # ============================================================
@@ -39,22 +39,34 @@ SUBMIT_VBF_HHbbbb=false
 SUBMIT_QCD_Dijet=false
 # Which QCD Dijet JZ slices to submit (space-separated list of 0-9; empty = all).
 # e.g. "1" to re-submit only JZ1, "0 1 2" for the first three.
-#QCD_JZ_SLICES="0 2 3 4 5 6 7 8 9"
-QCD_JZ_SLICES="0 8"
+QCD_JZ_SLICES="0 1 2 3 4 5 6 7 8 9"
+#QCD_JZ_SLICES="0 1"
 SUBMIT_ttbar_allhad=false
 SUBMIT_ttbar_semilep=false
 SUBMIT_ttbar_dilep=false
 SUBMIT_Zprime=false
 SUBMIT_ZvvHbb=false
-SUBMIT_Zmumu=true
+SUBMIT_Zmumu=false
+SUBMIT_Zee=false
 SUBMIT_displaced_dark_photon=false
 SUBMIT_emerging_jets=false
 SUBMIT_StauStauLLP=false
-
+SUBMIT_SUEP=false
+SUBMIT_GG_rpv_UDB=false
+SUBMIT_VBF_H_ZZ4nu=false
+SUBMIT_HH_bbtt=false
+SUBMIT_ggH_yy=true
+SUBMIT_HH_bbyy=true
 
 # Run JETM42 derivation alongside GEP ntuple production.
 # Set false to run GEP only (uses run_gep_only.sh, drops DAOD output).
 SUBMIT_DERIVATION=true
+
+# Also write offline cells (2sigma), the per-event cell branches of every cell
+# collection, and the calo cell map (CaloCells.root).
+# Adds "_OfflineCells2sigma" to the output dataset name so it never collides
+# with a production without them.
+OFFLINE_CELLS_2SIGMA=true
 
 # ============================================================
 # Helper: query number of files in a dataset via rucio.
@@ -115,6 +127,14 @@ submit() {
     local label=$2
     local run_opts="${3:-}"
     local outds="user.mlarson.GEPNtupleJETM42.${label}.PU${PILEUP}.${VERSION}"
+    # Extra outputs go last: pathena numbers _EXTn in --extOutFile order (EXT0 GEP, EXT1 DAOD)
+    local cells_outfile=""
+
+    if ${OFFLINE_CELLS_2SIGMA}; then
+        run_opts+="${run_opts:+ }--offline-cells 2sigma --caloCellsMap 1 --cellsInfo 1"
+        outds+="_OfflineCells2sigma"
+        cells_outfile=",CaloCells.root"
+    fi
 
     echo "------------------------------------------------------------"
     echo "  label : ${label}"
@@ -130,7 +150,7 @@ submit() {
             --inDS              "${inds}"                                        \
             --memory            "4000"                                           \
             --outDS             "${outds}"                                       \
-            --extOutFile        "outputGEPNtuple.root"                           \
+            --extOutFile        "outputGEPNtuple.root${cells_outfile}"           \
             --nFilesPerJob      "${N_FILES_PER_JOB}"                             \
             $(extra_opts "${inds}")
         return
@@ -142,7 +162,7 @@ submit() {
         --inDS              "${inds}"                                        \
         --memory            "4000"                                           \
         --outDS             "${outds}"                                       \
-        --extOutFile        "outputGEPNtuple.root,DAOD_JETM42.outputDAOD_JETM42.pool.root" \
+        --extOutFile        "outputGEPNtuple.root,DAOD_JETM42.outputDAOD_JETM42.pool.root${cells_outfile}" \
         --nFilesPerJob      "${N_FILES_PER_JOB}"                             \
         $(extra_opts "${inds}")
 }
@@ -235,6 +255,15 @@ if ${SUBMIT_Zmumu}; then
 fi
 
 # ============================================================
+# Z -> e e
+# ============================================================
+if ${SUBMIT_Zee}; then
+    submit \
+        "mc21_14TeV.601189.PhPy8EG_AZNLO_Zee.recon.AOD.e8557_s4422_${RECO_TAG}" \
+        "Zee"
+fi
+
+# ============================================================
 # Displaced dark photon (HAHM Zd->Zd->4e)
 # ============================================================
 if ${SUBMIT_displaced_dark_photon}; then
@@ -254,10 +283,72 @@ fi
 
 # ============================================================
 # Stau-Stau LLP (long-lived, 10ns lifetime)
-# r16129 = <mu>=140, r16130 = <mu>=200, selected via ${RECO_TAG}.
+# r16128 = <mu>=0, r16129 = <mu>=140, r16130 = <mu>=200, selected via ${RECO_TAG}.
 # ============================================================
 if ${SUBMIT_StauStauLLP}; then
     submit \
         "mc21_14TeV.516672.MGPy8EG_A14NNPDF23LO_StauStauLLP_500_0_10ns.recon.AOD.e8557_s4422_${RECO_TAG}" \
         "StauStauLLP_500_0_10ns"
+fi
+
+# ============================================================
+# ggH -> SUEP (fully hadronic dark shower, m_H = 125 GeV)
+# Only the r16130 (<mu>=200) production is confirmed so far.
+# ============================================================
+if ${SUBMIT_SUEP}; then
+    submit \
+        "mc21_14TeV.802552.Py8_HtoSUEP_ggH_fullhad_125_3p00_3p00_noFilter.recon.AOD.e8582_s4422_${RECO_TAG}" \
+        "SUEP_ggH_fullhad_125_3p00_3p00"
+fi
+
+# ============================================================
+# Gluino pair, RPV UDB decay via squarks (200 GeV)
+# Only the r16130 (<mu>=200) production is confirmed so far.
+# ============================================================
+if ${SUBMIT_GG_rpv_UDB}; then
+    submit \
+        "mc21_14TeV.504510.MGPy8EG_A14NNPDF23LO_GG_rpv_UDB_200_squarks.recon.AOD.e8557_s4422_${RECO_TAG}" \
+        "GG_rpv_UDB_200_squarks"
+fi
+
+
+# ============================================================
+# Gluino pair, RPV UDB decay via squarks (200 GeV)
+# Only the r16130 (<mu>=200) production is confirmed so far.
+# ============================================================
+if ${SUBMIT_VBF_H_ZZ4nu}; then
+    submit \
+        "mc21_14TeV.602765.PhPy8EG_A14NN23LO_13p6_VBFH_m125_ZZ4nu_Filt_MET75.recon.AOD.e8557_s4422_${RECO_TAG}" \
+        "VBF_H_ZZ4nu"
+fi
+
+
+# ============================================================
+# Gluino pair, RPV UDB decay via squarks (200 GeV)
+# Only the r16130 (<mu>=200) production is confirmed so far.
+# ============================================================
+if ${SUBMIT_HH_bbtt}; then
+    submit \
+        "mc21_14TeV.603276.PhPy8EG_PDF4LHC21_HHbbtt_HLLHC_chhh1p0_hh.recon.AOD.e8564_s4422_${RECO_TAG}" \
+        "HH_bbtt"
+fi
+
+# ============================================================
+# ggH -> gamma gamma
+# ============================================================
+if ${SUBMIT_ggH_yy}; then
+    submit \
+        "mc21_14TeV.601521.PhPy8EG_PDF4LHC21_ggH_MINLO_gammagamma.recon.AOD.e8557_s4422_${RECO_TAG}" \
+        "ggH_yy" \
+        "-higgs"
+fi
+
+# ============================================================
+# ggF HH -> bbyy
+# ============================================================
+if ${SUBMIT_HH_bbyy}; then
+    submit \
+        "mc21_14TeV.603275.PhPy8EG_PDF4LHC21_HHbbyy_HLLHC_chhh1p0.recon.AOD.e8564_s4422_${RECO_TAG}" \
+        "HH_bbyy" \
+        "-higgs"
 fi

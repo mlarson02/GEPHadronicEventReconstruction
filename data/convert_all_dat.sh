@@ -16,8 +16,8 @@
 #   ./convert_all_dat.sh --dry-run    # print what would be done, touch nothing
 set -uo pipefail
 
-SRC="/eos/home-m/mlarson/TransferMemPrintsLUTs/data/MemPrints_v3"
-DST="/eos/home-m/mlarson/TransferMemPrintsLUTs/data/MemPrints_v3_GEPFormat"
+SRC="/eos/home-m/mlarson/TransferMemPrintsLUTs/data/MemPrints_v2"
+DST="/eos/home-m/mlarson/TransferMemPrintsLUTs/data/MemPrints_v2_GEPFormat"
 CONVERTER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/convert_dat.py"
 
 DRY_RUN=0

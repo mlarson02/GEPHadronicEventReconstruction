@@ -13,10 +13,10 @@
 # match. A row where they differ is flagged with '*' — use --diff to list exactly
 # which file indices are missing on which side.
 #
-# With --events it then opens every GEP ntuple and reports the event count (entries
-# in the "ntuple" tree) per process, with a QCD dijet JZ0-JZ9 subtotal, so the sample
-# summary table can be read straight off. Events are counted from the ntuples only:
-# the DAODs are the same events.
+# With --events it then opens the hadd'd HERNTupler output under ntuples/ and ntuples_PU140/
+# (<process>_v4, as written by submit_all_ntupler.sh) and reports the event count
+# (entries in "eventInfoTree") per process, with a QCD dijet JZ0-JZ9 subtotal, so the
+# sample summary table can be read straight off. Set GEP_NTUPLE_VERSION to change v4.
 #
 # Usage: ./check_grid_download_counts.sh [options] [process ...]
 #
@@ -46,6 +46,8 @@ set -e
 
 # Parent of the four production directories. Override to point at a copy.
 DATA_BASE="${GEP_DATA_BASE:-/data/larsonma/GEPHadronicEventReconstruction}"
+# HERNTupler output version read by --events: ntuples/<process>_v<N>.
+NTUPLE_VERSION="${GEP_NTUPLE_VERSION:-4}"
 
 SHOW_PU200=1
 SHOW_PU140=1
@@ -87,7 +89,16 @@ PROCESSES=(
     Zprime_ttbar_allhad_flatpT
     ZvvHbb
     Zmumu
+    Zee
+    DarkPhoton
+    EmergingJets
     StauStau
+    SUEPs
+    GG_rpv
+    VBF_H_ZZ4nu
+    HHbbtt
+    Hgammagamma
+    H_bbyy
 )
 
 # The dataset directory (user.mlarson.<...>_EXT0) sits one level below the process
@@ -242,9 +253,9 @@ fi
 # Event counts (--events)
 # ---------------------------------------------------------------------------
 # Everything above is a stat() walk over filenames; this part opens every ntuple and
-# reads its tree header, so it is the slow half and is opt-in. Counted from the EXT0
-# ntuples only: the EXT1 DAODs are derived from the same events, so counting both
-# sides would print the same number twice.
+# reads its tree header, so it is the slow half and is opt-in. Counted from the
+# HERNTupler outputs (ntuples/, ntuples_PU140/), i.e. the events the analysis sees,
+# not from the grid downloads tabulated above.
 #
 # Early return rather than wrapping the rest in an if, so the default path ends here.
 if [ "${COUNT_EVENTS}" -eq 0 ]; then
@@ -272,9 +283,10 @@ if [ -z "${PYBIN}" ]; then
     exit 0
 fi
 
-"${PYBIN}" - "${DATA_BASE}" "${PU_CSV}" "${EVENT_JOBS}" "${ROWS[@]}" <<'PYEOF'
-"""Per-process event counts, read from the GEP ntuples (EXT0)."""
+"${PYBIN}" - "${DATA_BASE}" "${PU_CSV}" "${EVENT_JOBS}" "${NTUPLE_VERSION}" "${ROWS[@]}" <<'PYEOF'
+"""Per-process event counts, read from the HERNTupler outputs."""
 import os
+import re
 import sys
 import glob
 from multiprocessing import Pool
@@ -285,11 +297,13 @@ ROOT.gErrorIgnoreLevel = ROOT.kError
 
 BASE, PU_CSV, NJOBS = sys.argv[1], sys.argv[2], max(1, int(sys.argv[3]))
 PUS = [p for p in PU_CSV.split(",") if p]
-PROCS = sys.argv[4:]
+VERSION = sys.argv[4]
+PROCS = sys.argv[5:]
 
-# Same mapping as the bash half; only the ntuple (EXT0) side is opened.
-NT_DIR = {"200": "GEPOutputReaderNTuples", "140": "GEPOutputReaderNTuples_PU140"}
-TREE = "ntuple"          # tree written by GepOutputReader, one entry per event
+NT_DIR = {"200": "ntuples", "140": "ntuples_PU140"}
+TREE = "eventInfoTree"   # filled once per processed event by HERNTupler
+# Fallback ntuple folders, tried in order when the default one has no hadd output.
+ALT_SAMPLES = {"ttbar_semilep": ["ttbar_semilep_cells"]}
 
 
 def count(path):
@@ -310,14 +324,20 @@ def count(path):
         return -1
 
 
-# One work item per file rather than per process: the slices are wildly uneven
-# (JZ0 has 500 files, StauStau 17), so per-process chunks would leave workers idle.
+# One work item per (process, pile-up) merged file.
 work = []
 for proc in PROCS:
     for pu in PUS:
-        pattern = os.path.join(BASE, NT_DIR[pu], proc, "*", "*.root")
-        for path in sorted(glob.glob(pattern)):
-            work.append((proc, pu, path))
+        # QCD_Dijet/JZ3 -> QCD_Dijet_JZ3_v4, matching submit_all_ntupler.sh
+        names = [proc.replace("/", "_")] + ALT_SAMPLES.get(proc, [])
+        for name in names:
+            pattern = os.path.join(BASE, NT_DIR[pu], "%s_v%s" % (name, VERSION), "*.root")
+            # hadd output only (no _NNNNNN index); the per-job files would double count.
+            merged = [p for p in sorted(glob.glob(pattern))
+                      if not re.search(r"_\d{6}\.root$", p)]
+            if merged:
+                work.extend((proc, pu, p) for p in merged)
+                break
 
 # (proc, pu) -> [events, files_read, files_bad]
 tally = dict(((p, u), [0, 0, 0]) for p in PROCS for u in PUS)

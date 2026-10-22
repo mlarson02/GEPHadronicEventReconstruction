@@ -1337,9 +1337,9 @@ void metBaselineValidation(bool signalBool = true,          // true = signal sam
 //
 // Some flags cannot be raised on their own, and no case pretends otherwise. A single
 // object at E_T = 8191 cannot fit both components in +-4095, so the upstream cases also
-// raise Ex/Ey overflow. MET can only overflow once a component has passed 4095, so every
-// MET overflow case also raises Ex or Ey. The flags each case ACTUALLY raises are listed
-// per event in the _Cases.txt file.
+// saturate Ex/Ey. MET can only overflow once a component has passed 4095, so every MET
+// overflow case also saturates Ex or Ey. Ex/Ey saturation no longer has a TOB flag; the
+// _Cases.txt file lists it per event after the three TOB flags it ACTUALLY raises.
 // =====================================================================================
 
 // Set to true to print every input object into the run log as well as the per-event terms.
@@ -1544,8 +1544,8 @@ inline MetValidationEvent makeComponentBoundaryEvent(bool xComponent, int target
     event.name = axis + "_" + (target > 0 ? "+" : "") + std::to_string(target);
     event.description = "towers only, " + axis + " = " + std::to_string(target) + " exactly; " +
                         (std::abs(target) > static_cast<int>(maskN(met_tob_signed_mag_bit_length_))
-                             ? "just outside +-4095, " + axis + " overflow"
-                             : "largest magnitude that fits, no " + axis + " overflow");
+                             ? "just outside +-4095, " + axis + " saturates"
+                             : "largest magnitude that fits, no " + axis + " saturation");
 
     if (etA < 0 || etB < 0) {
         std::cerr << "Error: no E_T reaches " << axis << " = " << target << " for case " << event.name << std::endl;
@@ -1602,14 +1602,14 @@ inline std::vector<MetValidationEvent> makeMetEdgeCaseEvents() {
         MetValidationEvent event;
         event.name = "upstream_tower";
         event.description = "one tower at E_T = 8191: upstream flag on tower and total; "
-                            "a lone 8191 cannot fit both components in +-4095, so Ex/Ey flags fire too";
+                            "a lone 8191 cannot fit both components in +-4095, so Ex/Ey saturate too";
         event.towers = {makeMemPrintObject(phiDiag, eta, met_random_et_saturated_)};
         events.push_back(event);
     }
     {
         MetValidationEvent event;
         event.name = "upstream_jet";
-        event.description = "one jet at E_T = 8191: upstream flag on jet and total; Ex/Ey flags fire too";
+        event.description = "one jet at E_T = 8191: upstream flag on jet and total; Ex/Ey saturate too";
         event.jets = {makeMemPrintObject(phiDiag, eta, met_random_et_saturated_)};
         events.push_back(event);
     }
@@ -1678,7 +1678,7 @@ inline std::vector<MetValidationEvent> makeMetEdgeCaseEvents() {
     {
         MetValidationEvent event;
         event.name = "met_fits_components_overflow";
-        event.description = "towers near pi/4, |Ex| ~= |Ey| ~= 5693: Ex and Ey overflow, "
+        event.description = "towers near pi/4, |Ex| ~= |Ey| ~= 5693: Ex and Ey saturate, "
                             "MET ~= 8051 still fits (sum of squares below 2^26)";
         event.towers = {makeMemPrintObject(phiQuarterLow,  eta, 4031),
                         makeMemPrintObject(phiQuarterHigh, eta, 4031)};
@@ -1688,7 +1688,7 @@ inline std::vector<MetValidationEvent> makeMetEdgeCaseEvents() {
         MetValidationEvent event;
         event.name = "met_overflow_square";
         event.description = "towers near pi/4, |Ex| ~= |Ey| ~= 5992: MET overflow from the sum of squares "
-                            "with both components below 8192; Ex, Ey, SumET overflow too";
+                            "with both components below 8192; Ex, Ey saturate and SumET overflows too";
         event.towers = {makeMemPrintObject(phiQuarterLow,  eta, 4243),
                         makeMemPrintObject(phiQuarterHigh, eta, 4243)};
         events.push_back(event);
@@ -1697,7 +1697,7 @@ inline std::vector<MetValidationEvent> makeMetEdgeCaseEvents() {
         MetValidationEvent event;
         event.name = "met_overflow_component";
         event.description = "towers straddling phi = 0 at E_T 8190, Ex ~= -16360: MET overflow from a "
-                            "component >= 8192; Ex and SumET overflow too";
+                            "component >= 8192; Ex saturates and SumET overflows too";
         event.towers = {makeMemPrintObject(phiZeroLow,  eta, met_random_et_max_clean_),
                         makeMemPrintObject(phiZeroHigh, eta, met_random_et_max_clean_)};
         events.push_back(event);
@@ -1708,7 +1708,7 @@ inline std::vector<MetValidationEvent> makeMetEdgeCaseEvents() {
     {
         MetValidationEvent event;
         event.name = "cancel_to_zero";
-        event.description = "tower and jet terms each Ex ~= -/+16360 (Ex and MET overflow), "
+        event.description = "tower and jet terms each Ex ~= -/+16360 (Ex saturates, MET overflows), "
                             "total Ex = 0: total has SumET overflow only";
         event.towers = {makeMemPrintObject(phiZeroLow, eta, met_random_et_max_clean_),
                         makeMemPrintObject(phiZeroHigh, eta, met_random_et_max_clean_)};
@@ -1719,7 +1719,7 @@ inline std::vector<MetValidationEvent> makeMetEdgeCaseEvents() {
     {
         MetValidationEvent event;
         event.name = "cancel_in_range";
-        event.description = "tower term Ex ~= -16360 and jet term Ex ~= +13980, both overflowing; "
+        event.description = "tower term Ex ~= -16360 and jet term Ex ~= +13980, both saturating; "
                             "total Ex ~= -2380 fits: total has SumET overflow only";
         event.towers = {makeMemPrintObject(phiZeroLow, eta, met_random_et_max_clean_),
                         makeMemPrintObject(phiZeroHigh, eta, met_random_et_max_clean_)};
@@ -1783,7 +1783,8 @@ inline void appendMetRandomEvents(std::vector<MetValidationEvent>& events,
     }
 }
 
-// The five TOB flags of one term, in TOB order [62] -> [58], for the _Cases.txt file.
+// The three TOB flags of one term, in TOB order [63] -> [61], then the Ex/Ey saturation
+// diagnostics, which are not in the TOB, for the _Cases.txt file.
 // Raised through the same encoders writeMetBaselineLine uses.
 inline std::string metTermFlagString(const MetTermDigitized& term) {
     bool exOverflow = false, eyOverflow = false, sumEtOverflow = false;
@@ -1791,8 +1792,8 @@ inline std::string metTermFlagString(const MetTermDigitized& term) {
     metTobTwosComplementEt(term.metY, eyOverflow);
     metTobSumEt(term.sumEt, sumEtOverflow);
     std::stringstream flags;
-    flags << "up=" << term.inputSaturated << " met=" << term.metOverflow
-          << " sum=" << sumEtOverflow << " ey=" << eyOverflow << " ex=" << exOverflow;
+    flags << "sum=" << sumEtOverflow << " up=" << term.inputSaturated << " met=" << term.metOverflow
+          << " | ey=" << eyOverflow << " ex=" << exOverflow;
     return flags.str();
 }
 
@@ -1927,7 +1928,7 @@ void metRandomValidation(unsigned int seed = 12345,          // TRandom3 seed; m
 
     casesOutFile << "# MET edge-case / random validation, seed " << seed << ": "
                  << nFixedEvents << " fixed events, then " << nRandomEvents << " random\n"
-                 << "# flags in TOB order: up=[62] met=[61] sum=[60] ey=[59] ex=[58]\n";
+                 << "# TOB flags: sum=[63] up=[62] met=[61]; after '|': ey/ex saturation at +-4095, not in the TOB\n";
 
     // Per-event printouts to the log; same restorable redirect as the baseline path, and
     // every early return is above it.

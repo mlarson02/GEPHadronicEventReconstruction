@@ -59,7 +59,7 @@ SIGNAL_STRINGS = ["ZvvHbb", "ttbar_allhad", "ttbar_semilep", "ttbar_dilep", "Zmu
 # filename.
 PU_SUPPRESSION           = [True]
 ETA_SK_OBJECTS           = [True]     # EtaSK
-JET_ET_THRESHOLDS        = [55.0]      # no jet E_T threshold
+JET_ET_THRESHOLDS        = [65.0, 70.0]      # no jet E_T threshold
 TOWER_ET_THRESHOLDS      = [2.0]      # no tower E_T threshold
 DO_JET_TOWER_OR          = [False]   # OR and the corresponding NoOR
 SCALE_FACTOR_PAIRS       = [(1.0, 1.0)]    # twrSF0p4_jetSF1

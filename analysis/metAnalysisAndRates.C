@@ -159,6 +159,27 @@ struct ProcLabelOverride {
     ~ProcLabelOverride() { gProcLabel = saved; }
 };
 
+// Top-right process label from the sample name in the input ntuple path; "" for an unknown sample.
+std::string ProcLabelFromPath(const std::string& path) {
+    const std::string tag = getSampleTag(path);
+    if (tag.find("ZvvH125_bb")    != std::string::npos) return "Z #rightarrow #nu#bar{#nu}, H #rightarrow b#bar{b}";
+    if (tag.find("VBFH125_ZZ4nu") != std::string::npos) return "VBF H #rightarrow ZZ #rightarrow 4#nu";
+    if (tag.find("Zmumu")         != std::string::npos) return "Z #rightarrow mumu";
+    if (tag.find("ttbar") != std::string::npos) {
+        if (tag.find("semilep") != std::string::npos) return "t#bar{t} semileptonic decay";
+        if (tag.find("dilep")   != std::string::npos) return "t#bar{t} dileptonic decay";
+        if (tag.find("allhad")  != std::string::npos) return "t#bar{t} all-hadronic decay";
+    }
+    // StauStauLLP_<mass>_<?>_<lifetime>ns, lifetime written with p for the decimal point
+    std::smatch m;
+    if (std::regex_search(tag, m, std::regex("StauStauLLP_([0-9]+)_[0-9]+_([0-9p]+)ns"))) {
+        std::string tau = m[2].str();
+        std::replace(tau.begin(), tau.end(), 'p', '.');
+        return "#tilde{#tau}#tilde{#tau} LLP, " + m[1].str() + " GeV, " + tau + " ns";
+    }
+    return "";
+}
+
 // Sixteen entries so a 16-config multi-file overlay does not wrap round. Past the first six this
 // follows the same order as the black-first mcols arrays in the multi-file helpers, with kBlack
 // moved to the end of the first twelve since those lead with it. The last four are the Petroff
@@ -2094,8 +2115,16 @@ void drawRateVsEffOverlay(std::vector<TGraph*> graphs,
     // of 0.14, which puts the frame's top edge at 0.86. A legend top above that draws its first
     // row on top of the frame line rather than inside the plot.
     const double legTop = 0.84;
-    TLegend leg(0.20, std::max(0.45, legTop - 0.05 * nLeg), 0.52, legTop);
-    leg.SetBorderSize(0); leg.SetFillStyle(0); leg.SetTextSize(0.025);
+    // Rows that fit between legTop and 0.45 (above the 80 kHz line); overflow spills into a
+    // second column, filled top-down, with each column's height set by its own row count.
+    const int kMaxLegRows = 7;
+    const int nLegRows = (nLeg <= kMaxLegRows) ? nLeg : std::max(kMaxLegRows, (nLeg + 1) / 2);
+    const int nRightRows = nLeg - std::min(nLeg, nLegRows);
+    TLegend leg(0.20, legTop - 0.05 * std::min(nLeg, nLegRows), 0.52, legTop);
+    TLegend legR(0.54, legTop - 0.05 * std::max(nRightRows, 1), 0.86, legTop);
+    for (TLegend* l : {&leg, &legR}) {
+        l->SetBorderSize(0); l->SetFillStyle(0); l->SetTextSize(0.025);
+    }
 
     bool first = true;
     for (unsigned int i = 0; i < cut.size(); i++) {
@@ -2106,7 +2135,7 @@ void drawRateVsEffOverlay(std::vector<TGraph*> graphs,
         cut[i]->SetLineWidth(2);
         cut[i]->GetXaxis()->SetTitle("Signal Efficiency");
         cut[i]->GetYaxis()->SetTitle("Estimated Background Rate [Hz]");
-        leg.AddEntry(cut[i], labels[i].c_str(), "lp");
+        ((int)i < nLegRows ? leg : legR).AddEntry(cut[i], labels[i].c_str(), "lp");
         if (cut[i]->GetN() == 0) continue;   // this config has no point above the floor
         cut[i]->Draw(first ? "AP" : "P SAME");
         if (first) {
@@ -2134,6 +2163,7 @@ void drawRateVsEffOverlay(std::vector<TGraph*> graphs,
 
     gPad->Modified(); gPad->Update();
     leg.Draw();
+    if (nRightRows > 0) legR.Draw();
     c.cd(); DrawATLASLabel(); c.SaveAs(outputPath.c_str());
     for (auto* g : cut) delete g;
 }
@@ -2399,6 +2429,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
     std::vector<TH1F*> sig_h_gMET_Rms_vec,  back_h_gMET_Rms_vec;
     std::vector<TH1F*> sig_h_jMET_vec,      back_h_jMET_vec;
     std::vector<TH1F*> sig_h_metTruthNonInt_vec, back_h_metTruthNonInt_vec;
+    std::vector<TH1F*> sig_h_metTruthCalo_vec,   back_h_metTruthCalo_vec; // |MET_Truth["Int"]| = truth calo MET
 
     // Weighted background histograms for rate vs threshold
     std::vector<TH1F*> back_hw_SumJetET_vec;   // H_T
@@ -5662,9 +5693,11 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
         // Kept for the closing summary: the per-file directory name is built from the emulator
         // output basename and the config label, so it is not reconstructible from outputDir alone.
         perFileOutputDirs.push_back(fDir);
-        // Per-file legend header — use the process-specific name when provided, else the global one.
-        std::string fileSignalName = (fileIt < signalNames.size() && !signalNames[fileIt].empty())
-            ? signalNames[fileIt] : signalName;
+        // Per-file process label — from the input path, else signalNames[fileIt], else the global one.
+        std::string fileSignalName = ProcLabelFromPath(signalFiles[fileIt].first);
+        if (fileSignalName.empty())
+            fileSignalName = (fileIt < signalNames.size() && !signalNames[fileIt].empty())
+                ? signalNames[fileIt] : signalName;
         // Per-file plots show the process name at the top-right of the ATLAS label (not in legends).
         gProcLabel = fileSignalName;
         // Quote the pileup of the sample actually being processed, not a hardcoded 200.
@@ -7639,7 +7672,11 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
     // whole block so the plots drawn by helpers that take no signalName (turn-ons, profiles) get
     // it too; the background-only helpers still override it to "QCD dijet" via BkgProcLabel.
     // A mixed-process run gets no label at all — see multipleSignalProcesses above.
-    const std::string mfSignalName = multipleSignalProcesses ? std::string() : signalName;
+    std::string mfSignalName;
+    if (!multipleSignalProcesses && !signalFiles.empty()) {
+        mfSignalName = ProcLabelFromPath(signalFiles[0].first);
+        if (mfSignalName.empty()) mfSignalName = signalName;
+    }
     gProcLabel = mfSignalName;
     if (signalFiles.size() > 1) {
         std::string mDir = overlayDir;
@@ -8154,8 +8191,9 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
     // which config. List them alongside the multi-file overlay directory.
     std::cout << "\nDone. Plots saved to " << outputDir << "\n";
     for (unsigned int i = 0; i < perFileOutputDirs.size(); i++) {
-        const std::string procName = (i < signalNames.size() && !signalNames[i].empty())
-            ? signalNames[i] : signalName;
+        std::string procName = ProcLabelFromPath(signalFiles[i].first);
+        if (procName.empty())
+            procName = (i < signalNames.size() && !signalNames[i].empty()) ? signalNames[i] : signalName;
         std::cout << "  [" << labels[i] << "] " << procName << "\n"
                   << "      " << perFileOutputDirs[i] << "\n";
     }
@@ -8211,25 +8249,31 @@ void metAnalysisAndRates() {
         //
         //
         //
+        /*{ sigInput,             emuDir + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"},
         { sigInput,             emuDir + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt40_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"},
         { sigInput,             emuDir + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt45_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"},
         { sigInput,             emuDir + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"},
         { sigInput,             emuDir + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt55_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"},
         { sigInput,             emuDir + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"},
+        { sigInput,             emuDir + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt65_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"},
+        { sigInput,             emuDir + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt70_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"},*/
 
-        /*{ sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt40_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        /*{ sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        { sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt40_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
         { sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt45_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
         { sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
         { sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt55_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },*/
+        { sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        { sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt65_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        { sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt70_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },*/
 
-        /*{ sigInput,             emuDir + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"                },
-        { sigInputTtbarSemilep, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
-        { sigInputTtbarDilep,   emuDir + "mc21_14TeV_ttbar_hdamp258p75_dilep_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { sigInputTtbarAllhad, emuDir + "mc21_14TeV_ttbar_hdamp258p75_allhad_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { sigInputStauStau,  emuDir + "mc21_14TeV_StauStauLLP_500_0_10ns_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { sigInputZmumu,  emuDir + "mc21_14TeV_Zmumu_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },*/
+        { sigInput,             emuDir + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"                },
+        { sigInputTtbarSemilep, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarDilep,   emuDir + "mc21_14TeV_ttbar_hdamp258p75_dilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        { sigInputTtbarAllhad, emuDir + "mc21_14TeV_ttbar_hdamp258p75_allhad_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        { sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        //{ sigInputStauStau,  emuDir + "mc21_14TeV_StauStauLLP_500_0_10ns_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        //{ sigInputZmumu,  emuDir + "mc21_14TeV_Zmumu_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },*/
 
 
 
@@ -8242,20 +8286,23 @@ void metAnalysisAndRates() {
 
     std::vector<std::pair<std::string, std::string>> backgroundFiles = {
         // PU 200 signal comparison
+        /*{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
         { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt40_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
         { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt45_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
         { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
         { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt55_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
         { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt65_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt70_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },*/
 
 
-        /*{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },*/
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
 
         //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt15_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
         //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt15_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
@@ -8270,21 +8317,23 @@ void metAnalysisAndRates() {
 
         //"PU140",
         //"PU200"
-
+        /*"J0_T2_EtaSK",
         "J40_T2_EtaSK",
         "J45_T2_EtaSK",
         "J50_T2_EtaSK",
         "J55_T2_EtaSK",
         "J60_T2_EtaSK",
+        "J65_T2_EtaSK",
+        "J70_T2_EtaSK",*/
 
         
 
-        /*"Nominal_ZvvHbb",
+        "Nominal_ZvvHbb",
         "Nominal_ttsemilep",
         "Nominal_ttdilep",
         "Nominal_tthad",
         "Nominal_HZZ4nu",
-        "Nominal_StauStau",
+        /*"Nominal_StauStau",
         "Nominal_Zmumu",*/
 
         /*"J40_T2_OR_TC0.3_Calib",
@@ -8368,8 +8417,8 @@ void metAnalysisAndRates() {
     //std::string signalName = "VBF H #rightarrow ZZ #rightarrow 4#nu";            // VBF H->ZZ->4nu
     //std::string signalName = "#tilde{#tau}#tilde{#tau} LLP, 500 GeV, 10 ns";     // stau-stau LLP
 
-    // Per-file legend header (parallel to signalFiles/labels) so each signal process gets
-    // its own label on per-file plots. Falls back to signalName for any unset entry.
+    // Per-file process label (parallel to signalFiles/labels). Only used for samples that
+    // ProcLabelFromPath does not recognise; falls back to signalName for any unset entry.
     std::vector<std::string> signalNames = {
         "Z #rightarrow #nu#bar{#nu}, H #rightarrow b#bar{b}",
         "t#bar{t} semileptonic decay",
@@ -8397,7 +8446,7 @@ void metAnalysisAndRates() {
     //std::string overlayDir = "multiFileOverlay_MET_GEPJwoJ_HardThresholdScan_ZvvHbb_PU200_Scan2/";
     //std::string overlayDir = "multiFileOverlay_MET_CalibJets_J0J15_T0T2_ORxCoeff_ZvvHbb_PU140/";   // JES-calibrated jets full scan
     //std::string overlayDir = "multiFileOverlay_MET_CalibVsNoCalib_J0T2_J15T2_NoOR_TC1_ZvvHbb_PU140/";   // Calib vs NoCalib block above
-    std::string overlayDir = "multiFileOverlay_MET_NewSamples_Nominal_PU200/";   // calibrated jet E_T threshold scan above
+    std::string overlayDir = "multiFileOverlay_MET_NewSamples_JetEtScan_VBF_H_Nominal_PU200/";   // calibrated jet E_T threshold scan above
 
     //mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt2_EtaSK_NoOR_twrSF0p4_jetSF1_GEPJwoJ_hardEt10.root
     //std::string overlayDir = "multiFileOverlay_MET_RateVsPileup_ZmumuPUComparison/";   // rate vs mu study above
