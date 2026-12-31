@@ -19,12 +19,14 @@
 //
 // The argument is a single path or a glob. A glob keeps the callers' existing
 // std::vector<std::pair<std::string,std::string>> input config intact — only the
-// path literal changes.
+// path literal changes. A matched .txt file is a list of ntuples (paths or root:// URLs, one per line, from
+// condor/make_ntuple_file_lists.sh) and stands for the files in it, in that order.
 
 #include <glob.h>
 
 #include <algorithm>
 #include <cctype>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <set>
@@ -184,7 +186,8 @@ public:
         auto stem = [](const std::string& p) {
             return (p.size() > 5 && p.compare(p.size() - 5, 5, ".root") == 0) ? p.substr(0, p.size() - 5) : p;
         };
-        const std::string ntGlob  = stem(ntuplePath) + "_*.root";
+        // A .txt ntuple list already names the per-job pieces
+        const std::string ntGlob  = IsFileList(ntuplePath) ? ntuplePath : stem(ntuplePath) + "_*.root";
         const std::string emuGlob = stem(emuPath) + "_file*.root";
 
         const std::vector<std::string> ntFiles = ExpandGlob(ntGlob.c_str());
@@ -320,6 +323,20 @@ public:
         return chain;
     }
 
+    // A second chain over treeName with its own branch addresses, kept under `key` so pruning and
+    // Close() cover it; nullptr if absent. Lets a tree stand in for one the input lacks while the
+    // original is still read through Get() (e.g. resim g/jFEX jets for the dropped AOD ones).
+    TTree* GetIndependent(const char* treeName, const std::string& key) {
+        std::map<std::string, TChain*>::iterator it = fChains.find(key);
+        if (it != fChains.end()) return it->second;
+        if (fTreeNames.find(treeName) == fTreeNames.end()) return nullptr;
+        TChain* chain = new TChain(treeName);
+        for (size_t i = 0; i < fFiles.size(); ++i) chain->Add(fFiles[i].c_str());
+        chain->LoadTree(0);
+        fChains[key] = chain;
+        return chain;
+    }
+
     // Prune every tree this source has handed out — one call per input file, placed after the
     // macro's SetBranchAddress block. Only trees actually fetched via Get() exist here, so a tree
     // the macro never asked for costs nothing either way.
@@ -369,6 +386,8 @@ private:
         return a.size() < b.size();
     }
 
+    static bool IsFileList(const std::string& p) { return p.size() > 4 && p.compare(p.size() - 4, 4, ".txt") == 0; }
+
     static std::vector<std::string> ExpandGlob(const char* pattern) {
         std::vector<std::string> out;
         glob_t g;
@@ -378,7 +397,15 @@ private:
         }
         globfree(&g);
         std::sort(out.begin(), out.end(), NaturalLess);
-        return out;
+        // Replace each .txt list by its files, keeping the list's own order
+        std::vector<std::string> files;
+        for (size_t i = 0; i < out.size(); ++i) {
+            if (!IsFileList(out[i])) { files.push_back(out[i]); continue; }
+            std::ifstream list(out[i]);
+            for (std::string line; std::getline(list, line);)
+                if (!line.empty() && line[0] != '#') files.push_back(line);
+        }
+        return files;
     }
 
     std::vector<std::string>      fFiles;

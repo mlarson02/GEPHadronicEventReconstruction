@@ -46,7 +46,7 @@
 //     process        sample=ggF_hh_bbbb          HHbbbb_HLLHC
 //                    sample=ttbar_allhad         ttbar_hdamp258p75_allhad
 //                    sample=Zprime_ttbar_allhad_flatpT   flatpT_Zprime_tthad
-//     pileup         PU140  /  PU200             r16129 (=PU140) / r16130 (=PU200)
+//     pileup         PU140  /  PU200             r16129 (=PU140) / r16130 (=PU200), mc23: r17879 / r17880
 //     d_search       rMerge=0.001 / rMerge=2     rMerge_0.001 / rMerge_2
 //     input object   IO=gepCellsTowers           _IO_gepCellsTowers
 //                    IO=gepWTAConeCellsTowersJets
@@ -102,8 +102,8 @@
 //   "EtaSK" + PU140  -> no such outputs exist; use "_SK_"
 //   two rMerge_*     -> use one entry with '|'
 //
-// ALWAYS build the pair list with --pu both, then pin the pileup HERE with "r16130"
-// (PU200) or "r16129" (PU140). One list then serves every study, cross-pileup ones
+// ALWAYS build the pair list with --pu both, then pin the pileup HERE with "PU200" or "PU140"
+// (either campaign), or "r16130" / "r16129" (mc21 only). One list then serves every study, cross-pileup ones
 // included, and switching pileup never means regenerating it:
 //     cd ../condor && python3 submit_largeRJetCompute.py --pairs-only --pu both
 // A list built with --pu 140 or --pu 200 holds ONE pileup, and then no selection can
@@ -144,7 +144,30 @@
 const std::string kSeedMid =
     "_Seeds_2_R2_1.21_IO_gepCellsTowers_Seed_gepWTAConeCellsTowersJets";
 
+// ACTIVE: d_search 0.001 vs 2, jFEX seeds (40 GeV), 256 towers, EtaSK T2, v3, ggF PU200. Swap in
+// with the matching kPlotOverlayDir / kPlotOrder below; inputs from condor/submit_jet_tagger_v3_256towers_jFEXSeed.py.
+/*const std::vector<std::string> kPlotSelect =
+{ "sample=ggF_hh_bbbb", "r16130", "JES=calib", "rMerge_0.001|rMerge_2",
+  "_IOs_256_Seeds_2_R2_1.21_IO_gepCellsTowers_Seed_jFEXSRJ_EtaSK_T2_subjetEt40GeV_ewm0_mep1_mec30GeV_v3" };*/
+// Same study, ggF + ttbar all-had (4 pairs). ttbar from condor/submit_jet_tagger_v3_256towers_jFEXSeed_ttbar.py;
+// background state is shared, so ttbar needs no compute run. ggF only until the ttbar outputs exist.
+/*const std::vector<std::string> kPlotSelect =
+{ "sample=ggF_hh_bbbb|sample=ttbar_allhad", "r16130", "JES=calib", "rMerge_0.001|rMerge_2",
+  "_IOs_256_Seeds_2_R2_1.21_IO_gepCellsTowers_Seed_jFEXSRJ_EtaSK_T2_subjetEt40GeV_ewm0_mep1_mec30GeV_v3" };*/
+// Same, jFEX subjet 45 / mec 35: the only jFEX config at both d_search values in the v4 production
 const std::vector<std::string> kPlotSelect =
+{ "sample=ggF_hh_bbbb|sample=ttbar_allhad", "PU200", "JES=calib", "rMerge_0.001|rMerge_2",
+  "_IOs_256_Seeds_2_R2_1.21_IO_gepCellsTowers_Seed_jFEXSRJ_EtaSK_T2_subjetEt45GeV_ewm0_mep1_mec35GeV_v3" };
+
+// LRJ turn-on update, ggF PU200, calibrated production — seeded cone only (rMerge 0.001),
+// v3 re-clustering 256 towers vs v2 re-clustering 8 calibrated WTA cone jets, both EtaSK T2.
+// Pair list: --pairs-only --pu 200 --label lrjTurnOn_v3Towers256_v2Jets8 (see condor/).
+/*const std::vector<std::string> kPlotSelect =
+{ "sample=ggF_hh_bbbb", "r16130", "rMerge_0.001", "JES=calib",
+  "_IOs_256_Seeds_2_R2_1.21_IO_gepCellsTowers_Seed_gepWTAConeCellsTowersJets_EtaSK_T2_subjetEt25GeV_ewm0_mep1_mec20GeV_v3"
+  "|_IOs_8_Seeds_2_R2_1.21_IO_gepWTAConeCellsTowersJets_Seed_gepWTAConeCellsTowersJets_EtaSK_T2_subjetEt25GeV_ewm0_mep1_mec20GeV_v2" };*/
+
+/*const std::vector<std::string> kPlotSelect =
 // ACTIVE: BEFORE vs AFTER JES CALIBRATION, v2 nominal at PU200 (r16130) — ggF HH->4b and ttbar
 // all-had, each from the uncalibrated (towerEtCutFixed) and the calibrated (CalibJets) production;
 // d_search disabled, 8 IOs, WTA cone jets as input objects AND seeds, EtaSK, 2 GeV input-tower cut,
@@ -157,7 +180,7 @@ const std::vector<std::string> kPlotSelect =
 // selections below pick up BOTH productions wherever a configuration exists in both — add
 // "JES=calib" to them, or build the list with one --production.
 { "sample=ggF_hh_bbbb|sample=ttbar_allhad", "r16130", "rMerge_0.001", "_IOs_8_",
-  "_IO_gepWTAConeCellsTowersJets", "Seed_gepWTAConeCellsTowersJets_EtaSK_T2_subjetEt25GeV", "_v2.root" };
+  "_IO_gepWTAConeCellsTowersJets", "Seed_gepWTAConeCellsTowersJets_EtaSK_T2_subjetEt25GeV", "_v2.root" };*/
 // JES-CALIBRATED WTA CONE JETS (CalibJets production), PU140 (r16129) — ggF HH->4b and ttbar
 // all-had, each at both d_search values; WTA cone-jet seeds, EtaSK, 2 GeV input-tower cut,
 // subjet E_T 25 GeV, 256 IOs, towers in, v3 — 4 pairs, sharing the two background state files
@@ -311,7 +334,11 @@ const std::vector<std::string> kPlotSelect =
 //const std::string kPlotOverlayDir = "Zprime";
 //const std::string kPlotOverlayDir = "towerCut_T2_vs_T0_IOs256_ggF_PU200";
 //const std::string kPlotOverlayDir = "calibCompare_PU140";
-const std::string kPlotOverlayDir = "calibBeforeAfter_v2_nominal_PU200";
+//const std::string kPlotOverlayDir = "calibBeforeAfter_v2_nominal_PU200";
+//const std::string kPlotOverlayDir = "lrjTurnOn_v3Towers256_v2Jets8_ggF_PU200";
+//const std::string kPlotOverlayDir = "jFEXSeed_256Towers_dSearch0p001_vs_2_ggF_PU200";
+//const std::string kPlotOverlayDir = "jFEXSeed_256Towers_dSearch0p001_vs_2_ggF_ttbar_PU200";
+const std::string kPlotOverlayDir = "jFEXSeed45_256Towers_dSearch0p001_vs_2_ggF_ttbar_PU200";
 //const std::string kPlotOverlayDir = "09212026_ggF_really_MidpointSeeding_CompPU200";
 //const std::string kPlotOverlayDir = "inputObjects_towerCut_PUsup_IOs_ggF_PU200";
 
@@ -335,12 +362,29 @@ const std::string kPlotOverlayDir = "calibBeforeAfter_v2_nominal_PU200";
 // then calibrated ("after"), so the two arms of one process are adjacent and the uncalibrated
 // ggF curve owns the axes. Sample and production are pinned together by spanning the end of
 // the tagger directory into the start of the signal filename (both are in the matched text).
+// d_search comparison: disabled first, then d_search = 2
+/*const std::vector<std::string> kPlotOrder = {
+    "rMerge_0.001",
+    "rMerge_2"
+};*/
+// ggF + ttbar: per process (ggF first), d_search disabled then 2 within each
 const std::vector<std::string> kPlotOrder = {
+    "sample=ggF_hh_bbbb PU200 rMerge=0.001",
+    "sample=ggF_hh_bbbb PU200 rMerge=2",
+    "sample=ttbar_allhad PU200 rMerge=0.001",
+    "sample=ttbar_allhad PU200 rMerge=2"
+};
+// LRJ turn-on update: 256 towers first, then 8 jets (gFEX is always drawn last)
+/*const std::vector<std::string> kPlotOrder = {
+    "_IO_gepCellsTowers",
+    "_IO_gepWTAConeCellsTowersJets"
+};*/
+/*const std::vector<std::string> kPlotOrder = {
     "towerEtCutFixed/mc21_14TeV_HHbbbb",
     "CalibJets/mc21_14TeV_HHbbbb",
     "towerEtCutFixed/mc21_14TeV_ttbar",
     "CalibJets/mc21_14TeV_ttbar"
-};
+};*/
 // The seeding comparison, in the order the seeds are named in the study —
 // gFEX (25 GeV) -> WTA cone (25 GeV) -> jFEX (40 GeV). gFEX is drawn first, so it owns the
 // axes and takes the first palette colour. Only these three pairs survive the selection, so

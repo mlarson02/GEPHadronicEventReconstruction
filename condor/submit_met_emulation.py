@@ -8,12 +8,18 @@ dict maps each sample name to the directory containing its HERNTupler output
 files; all *.root files found there become separate jobs.
 
 Usage:
-  python3 submit_met_emulation.py [--dry-run] [--max-jobs N] [--label LABEL] [--pu 140]
+  python3 submit_met_emulation.py [--dry-run] [--max-jobs N] [--label LABEL] [--pu 140] [--uncalib]
+                                  [--campaign mc21] [--fidx N ...]
 
   --dry-run    print the .sub file without submitting
   --max-jobs N limit to first N jobs (useful for testing)
   --label STR  override the auto-generated label
   --pu N       pileup scenario (200 = default, 140 = the ntuples_PU140 mirrors)
+  --uncalib    uncalibrated WTACone jets instead of the JES-calibrated ones; outputs go to
+               outputNTuplesDev_METv4_UncalibJets (label gets "_uncalib")
+  --campaign C mc23 (default): the ntuples listed by make_ntuple_file_lists.sh (label gets "_mc23");
+               mc21: the local ntuples directories
+  --fidx N ... only these _file<N> pieces, to redo what hadd_emulator_outputs.sh reports as missing
 """
 
 import argparse
@@ -50,19 +56,19 @@ WRAPPER = Path(__file__).parent / "run_met_emulation_job.sh"
 #     jetEt0_towerEt0_EtaSK_NoOR_twrSF0p4_jetSF1
 # Zmumu is left out — the MET tables it feeds use the three truth-MET processes only. Add it back
 # to SIGNAL_STRINGS if the dimuon-p_T turn-ons are wanted at this configuration too.
-SIGNALS        = [True, False]        # True -> the signal processes below, False -> JZ dijet background
+#SIGNALS        = [True, False]        # True -> the signal processes below, False -> JZ dijet background
 #SIGNAL_STRINGS = ["ZvvHbb"]
-SIGNAL_STRINGS = ["ZvvHbb", "ttbar_allhad", "ttbar_semilep", "ttbar_dilep", "Zmumu", "VBF_H_ZZ4nu", "StauStauLLP_500_0_10ns"]
-#SIGNAL_STRINGS = ["Zmumu"]
+#SIGNAL_STRINGS = ["ZvvHbb", "ttbar_allhad", "ttbar_semilep", "ttbar_dilep", "VBF_H_ZZ4nu"]
+#SIGNAL_STRINGS = ["ttbar_semilep"]
 # EtaSK is selected by ETA_SK_OBJECTS=True; PU_SUPPRESSION must be True alongside it, since the
 # output tag is EtaSK either way and running both values would give two jobs writing the same
 # filename.
-PU_SUPPRESSION           = [True]
-ETA_SK_OBJECTS           = [True]     # EtaSK
-JET_ET_THRESHOLDS        = [65.0, 70.0]      # no jet E_T threshold
-TOWER_ET_THRESHOLDS      = [2.0]      # no tower E_T threshold
-DO_JET_TOWER_OR          = [False]   # OR and the corresponding NoOR
-SCALE_FACTOR_PAIRS       = [(1.0, 1.0)]    # twrSF0p4_jetSF1
+#PU_SUPPRESSION           = [True, False]
+#ETA_SK_OBJECTS           = [True, False]     # EtaSK
+#JET_ET_THRESHOLDS        = [0.0, 60.0]      # no jet E_T threshold
+#TOWER_ET_THRESHOLDS      = [0.0, 2.0]      # no tower E_T threshold
+#DO_JET_TOWER_OR          = [True]   # OR and the corresponding NoOR
+#SCALE_FACTOR_PAIRS       = [(1.0, 1.0)]    # twrSF0p4_jetSF1
 #SCALE_FACTOR_PAIRS       = [(0.3, 1.0), (1.0, 1.0)]
 #SCALE_FACTOR_PAIRS       = [()(1.0, 1.0)] 
 # --- GEP JwoJ MET ----------------------------------------------------------------------------
@@ -112,6 +118,83 @@ GEP_JWOJ_BLOCK_SIZES         = [2]
 #TOWER_ET_THRESHOLDS      = [2.0]
 #ETA_SK_OBJECTS           = [True]     # EtaSK
 #SCALE_FACTOR_PAIRS       = [(0.5, 1.0)]
+
+# --- SUEP SumET study: ggH -> SUEP signal only, against background already on disk ------------
+# SumET (= SumTowerET + SumJetET) carries no tower/jet coefficient, so twrSF1_jetSF1 is the only
+# pair needed. EtaSK/twrSF1 background exists for NoOR at jetEt0 and jetEt60 x every tower E_T
+# below, jetEt40/50 x towerEt 0-2, and OR only at towerEt0 x jetEt 40/50/60; the remaining
+# combinations come out signal-only (2 jobs each at 8 input files).
+#SIGNALS        = [True, False]
+#SIGNAL_STRINGS = ["SUEP_ggH_fullhad_125_3p00_3p00"]
+#PU_SUPPRESSION           = [True]
+#ETA_SK_OBJECTS           = [True]     # EtaSK
+#JET_ET_THRESHOLDS        = [0.0, 40.0, 60.0]
+#TOWER_ET_THRESHOLDS      = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0]
+#DO_JET_TOWER_OR          = [False]
+#SCALE_FACTOR_PAIRS       = [(1.0, 1.0)]
+
+# --- 12042026: Z' -> ttbar (all-hadronic, flat pT) SumET study, replaces the SUEP block above ---
+# Same grid as SUEP. Signal only: the JZ background comes from the SUEP submission (same configs,
+# same output names). Set SIGNALS = [True, False] if that background has to be rebuilt.
+#SIGNALS        = [True]
+#SIGNAL_STRINGS = ["ttbar_allhad"]
+#PU_SUPPRESSION           = [False]
+#ETA_SK_OBJECTS           = [False]     # EtaSK
+#JET_ET_THRESHOLDS        = [0.0, 40.0, 60.0]
+#TOWER_ET_THRESHOLDS      = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0]
+#DO_JET_TOWER_OR          = [False]
+#SCALE_FACTOR_PAIRS       = [(1.0, 1.0)]
+
+# --- 12082026: VBF H->ZZ->4nu calibrated jet E_T threshold scan, 5 GeV steps below 60 ------------
+# Nominal otherwise (T2 EtaSK NoOR twrSF1 jetSF1). jetEt0/60 exist for both; JZ jetEt40 exists, so
+# 40 is a second, signal-only submission: SIGNALS = [True], JET_ET_THRESHOLDS = [40.0]. Done.
+#SIGNALS        = [True, False]
+#SIGNAL_STRINGS = ["VBF_H_ZZ4nu"]
+#PU_SUPPRESSION           = [True]
+#ETA_SK_OBJECTS           = [True]     # EtaSK
+#JET_ET_THRESHOLDS        = [40.0]
+#TOWER_ET_THRESHOLDS      = [2.0]
+#DO_JET_TOWER_OR          = [False]
+#SCALE_FACTOR_PAIRS       = [(1.0, 1.0)]
+
+# --- 12162026: calibrated vs uncalibrated jets, Day-0 and derived thresholds: UNCALIBRATED arm -----
+# Submit with --uncalib. Calibrated arm already on disk (J0 T0 NoSK NoOR, J60 T2 EtaSK NoOR).
+# Two passes, the product grid cannot hold both points:
+#   pass 1, Day-0:   NoSK  J0  T0 NoOR   python3 submit_met_emulation.py --uncalib --label met_emulation_day0
+#   pass 2, derived: EtaSK J15 T2 NoOR   python3 submit_met_emulation.py --uncalib --label met_emulation_derived
+SIGNALS        = [True, False]
+SIGNAL_STRINGS = ["ZvvHbb", "ttbar_allhad", "ttbar_semilep", "ttbar_dilep", "VBF_H_ZZ4nu"]
+PU_SUPPRESSION           = [False]    # pass 1: NoSK
+ETA_SK_OBJECTS           = [False]
+JET_ET_THRESHOLDS        = [0.0]
+TOWER_ET_THRESHOLDS      = [0.0]
+#PU_SUPPRESSION           = [True]     # pass 2: EtaSK
+#ETA_SK_OBJECTS           = [True]
+#JET_ET_THRESHOLDS        = [15.0]
+#TOWER_ET_THRESHOLDS      = [2.0]
+DO_JET_TOWER_OR          = [False]
+SCALE_FACTOR_PAIRS       = [(1.0, 1.0)]
+
+# Explicit CONFIGS list disabled 11262026 (product grid only); also uncomment its branch in enumerate_jobs()
+# --- Explicit configuration list ------------------------------------------------------------
+# Non-empty -> exactly these points replace the PU_SUPPRESSION x JET_ET x DO_JET_TOWER_OR x
+# TOWER_ET x ETA_SK x SCALE_FACTOR product above (the GEP JwoJ grids still apply). Empty -> product.
+# Entry: (SK mode, jet E_T threshold, tower E_T threshold, OR, (towerScaleFactor, jetScaleFactor)).
+#SK_MODE_FLAGS = {"NoSK": (False, False), "SK": (True, False), "EtaSK": (True, True)}   # (puSuppression, useEtaSKObjects)
+
+# --- 11112026: SUEP SumET study WITH jet-tower OR, signal + JZ background --------------------
+# The six configs of the SUEP block in metAnalysisAndRates.C; none existed with OR.
+#SIGNALS        = [True, False]
+#SIGNAL_STRINGS = ["SUEP_ggH_fullhad_125_3p00_3p00"]
+#CONFIGS = [
+#    ("EtaSK",  0.0, 0.0, True, (1.0, 1.0)),
+#    ("NoSK",   0.0, 0.0, True, (1.0, 1.0)),
+#    ("NoSK",   0.0, 2.0, True, (1.0, 1.0)),
+#    ("EtaSK",  0.0, 2.0, True, (1.0, 1.0)),
+#    ("NoSK",  40.0, 2.0, True, (1.0, 1.0)),
+#    ("EtaSK", 40.0, 2.0, True, (1.0, 1.0)),
+#]
+
 # Number of input HERNTupler ntuples processed per Condor job.
 # Each job hadds its assigned inputs on the worker (preserving the sorted
 # order) and runs metEmulation once on the merged input — this amortises
@@ -137,9 +220,17 @@ _NTUPLE_BASE = "/data/larsonma/GEPHadronicEventReconstruction/ntuples"
 _NTUPLE_BASE_BY_PU = {
     200: _NTUPLE_BASE,
     140: "/data/larsonma/GEPHadronicEventReconstruction/ntuples_PU140",
+    0: "/data/larsonma/GEPHadronicEventReconstruction/ntuples_PU0",
 }
 # Pileup scenario for this submission; set from --pu in main().
 PILEUP = 200
+# "mc23" reads the ntuple lists of make_ntuple_file_lists.sh (ntuples on MWT2 or /data), "mc21" the local
+# directories above. Set from --campaign in main(), whose default is mc23.
+CAMPAIGN = "mc21"
+_LIST_BASE_MC23 = Path(__file__).resolve().parent / "ntupleLists_mc23"
+# JES-calibrated WTACone jets (*CalibJetsTree) by default; --uncalib sets this False (uncalibrated
+# *JetsTree, written to metEmulation.cc metOutputDir(false)). Set from --uncalib in main().
+CALIBRATED_WTACONE_JETS = True
 INPUT_DIRS = {
     "ZvvHbb":        f"{_NTUPLE_BASE}/ZvvHbb_v4/",
     "ttbar_allhad":  f"{_NTUPLE_BASE}/ttbar_allhad_v4/",
@@ -148,6 +239,8 @@ INPUT_DIRS = {
     "Zmumu":         f"{_NTUPLE_BASE}/Zmumu_v4/",
     "VBF_H_ZZ4nu":   f"{_NTUPLE_BASE}/VBF_H_ZZ4nu_v4/",
     "StauStauLLP_500_0_10ns": f"{_NTUPLE_BASE}/StauStau_v4/",
+    "SUEP_ggH_fullhad_125_3p00_3p00": f"{_NTUPLE_BASE}/SUEPs_v4/",
+    "Zprime_ttbar_allhad_flatpT": f"{_NTUPLE_BASE}/Zprime_ttbar_allhad_flatpT_v4/",
     "BACKGROUND": [
         f"{_NTUPLE_BASE}/QCD_Dijet_JZ0_v4/",
         f"{_NTUPLE_BASE}/QCD_Dijet_JZ1_v4/",
@@ -185,10 +278,15 @@ def bool_str(b: bool) -> str:
     return "true" if b else "false"
 
 
+def ntuple_base() -> str:
+    """Directory holding the per-sample directories for the selected campaign and pileup."""
+    return f"{_LIST_BASE_MC23}/PU{PILEUP}" if CAMPAIGN == "mc23" else _NTUPLE_BASE_BY_PU[PILEUP]
+
+
 def ntuple_dir(path: str) -> str:
     """Remap an INPUT_DIRS path (written for PU200) onto the selected pileup's
     ntuple base. PU140 mirrors the PU200 tree, so only the base differs."""
-    base = _NTUPLE_BASE_BY_PU[PILEUP]
+    base = ntuple_base()
     return path.replace(_NTUPLE_BASE, base, 1) if path.startswith(_NTUPLE_BASE) else path
 
 
@@ -211,6 +309,14 @@ def find_input_files(sample: str) -> list[str]:
     files = []
     for d in dirs:
         p = Path(d)
+        if CAMPAIGN == "mc23":
+            lists = list(p.glob("*_DAOD_NTUPLE_GEP.txt"))
+            if len(lists) != 1:   # all or nothing: a missing slice would shift the _file<N> numbers of the others
+                print(f"[warn] '{sample}': found {len(lists)} ntuple lists in {d}, need 1 "
+                      f"(make_ntuple_file_lists.sh --pu {PILEUP})")
+                return []
+            files.extend(lists[0].read_text().split())   # list order = output number = _file<N>
+            continue
         if not p.is_dir():
             print(f"[warn] Input directory not found for '{sample}': {d}")
             continue
@@ -262,10 +368,14 @@ def make_submit_file(jobs: list[dict], wrapper: str, label: str,
         # Default queue (no 4 h wall-clock cap). Re-add `+queue = "short"` once
         # jobs reliably finish well under 4 h, to access the larger short-queue slot pool.
         "getenv                = false",
+        # mc23 inputs are read over XRootD: needs the proxy, and a failed read is worth another try
+        *(["use_x509userproxy     = true",
+           "x509userproxy         = /home/larsonma/x509proxy",
+           "max_retries           = 2"] if CAMPAIGN == "mc23" else []),
         "",
-        # pileup is fixed for the whole submission, so it goes in the header rather
-        # than the per-job ItemData.
-        f"arguments = $(SIG) $(PUSUP) $(SIGSTR) $(JETET) $(JTOR) $(TOWERET) $(ETASK) $(INFILE) $(FIDX) $(TWRSF) $(JETSF) {PILEUP} $(JWOJ) $(JWOJHARDET) $(JWOJBLOCK)",
+        # pileup and calibration are fixed for the whole submission, so they go in the header
+        # rather than the per-job ItemData.
+        f"arguments = $(SIG) $(PUSUP) $(SIGSTR) $(JETET) $(JTOR) $(TOWERET) $(ETASK) $(INFILE) $(FIDX) $(TWRSF) $(JETSF) {PILEUP} $(JWOJ) $(JWOJHARDET) $(JWOJBLOCK) {bool_str(CALIBRATED_WTACONE_JETS)}",
         "log       = $(LOG)",
         "output    = $(OUT)",
         "error     = $(ERR)",
@@ -294,9 +404,16 @@ def enumerate_jobs(log_dir: str, label: str) -> list[dict]:
     # were before the option existed.
     jwoj_hard_ets = GEP_JWOJ_HARD_ET_THRESHOLDS if USE_GEP_JWOJ else [0.0]
     jwoj_blocks   = GEP_JWOJ_BLOCK_SIZES if USE_GEP_JWOJ else [1]
-    for pusup, jetet, jtor, toweret, etask, sfpair, jwojhardet, jwojblock in itertools.product(
-            PU_SUPPRESSION, JET_ET_THRESHOLDS, DO_JET_TOWER_OR,
-            TOWER_ET_THRESHOLDS, ETA_SK_OBJECTS, SCALE_FACTOR_PAIRS, jwoj_hard_ets, jwoj_blocks):
+    # Explicit CONFIGS branch disabled 11262026 (see the CONFIGS block above)
+    #if CONFIGS:
+    #    grid = [(SK_MODE_FLAGS[sk][0], jetet, jtor, toweret, SK_MODE_FLAGS[sk][1], sfpair, hard, blk)
+    #            for sk, jetet, toweret, jtor, sfpair in CONFIGS
+    #            for hard in jwoj_hard_ets for blk in jwoj_blocks]
+    #else:
+    grid = itertools.product(
+        PU_SUPPRESSION, JET_ET_THRESHOLDS, DO_JET_TOWER_OR,
+        TOWER_ET_THRESHOLDS, ETA_SK_OBJECTS, SCALE_FACTOR_PAIRS, jwoj_hard_ets, jwoj_blocks)
+    for pusup, jetet, jtor, toweret, etask, sfpair, jwojhardet, jwojblock in grid:
         twrsf, jetsf = sfpair
         for signal in SIGNALS:
             sig_list = SIGNAL_STRINGS if signal else ["BACKGROUND"]
@@ -318,6 +435,8 @@ def enumerate_jobs(log_dir: str, label: str) -> list[dict]:
                         algo_tag += f"_blk{jwojblock}x{jwojblock}"
 
                 input_files = find_input_files(sigstr)
+                if not input_files and CAMPAIGN == "mc23":
+                    sys.exit(f"[error] no mc23 inputs for '{sigstr}' at PU{PILEUP}")
                 if not input_files:
                     input_files = [""]
 
@@ -377,13 +496,27 @@ def main():
                         help="Print the fidx→filename mapping for every sample and exit")
     parser.add_argument("--lookup-fidx", type=int, nargs="+", metavar="N",
                         help="Look up which input file(s) correspond to the given output _fileN number(s) and exit")
-    parser.add_argument("--pu", type=int, default=200, choices=[140, 200], metavar="PILEUP",
+    parser.add_argument("--pu", type=int, default=200, choices=[0, 140, 200], metavar="PILEUP",
                         help="Pileup scenario (default: 200). 140 reads the ntuples_PU140 "
                              "mirror tree instead of ntuples.")
+    parser.add_argument("--campaign", default="mc23", choices=["mc23", "mc21"],
+                        help="mc23 (default): ntuple lists of make_ntuple_file_lists.sh. "
+                             "mc21: the local ntuples[_PU140] directories.")
+    parser.add_argument("--fidx", type=int, nargs="+", metavar="N",
+                        help="Submit only these _file<N> indices, e.g. the ones "
+                             "hadd_emulator_outputs.sh reports as missing")
+    parser.add_argument("--uncalib", action="store_true",
+                        help="Use the UNCALIBRATED WTACone jets (*JetsTree) instead of the "
+                             "JES-calibrated *CalibJetsTree ones; outputs go to "
+                             "outputNTuplesDev_METv4_UncalibJets.")
     args = parser.parse_args()
 
-    global PILEUP
+    global PILEUP, CALIBRATED_WTACONE_JETS, CAMPAIGN, FILES_PER_JOB
     PILEUP = args.pu
+    CAMPAIGN = args.campaign
+    if CAMPAIGN == "mc23":
+        FILES_PER_JOB = 1   # an mc23 ntuple already holds 10 GEP files (25k events, 3 GB)
+    CALIBRATED_WTACONE_JETS = not args.uncalib
 
     all_samples = list(SIGNAL_STRINGS) + ["BACKGROUND"]
 
@@ -404,12 +537,24 @@ def main():
                     print(f"  fidx {fidx:5d}  ->  {hits[fidx]}")
         return
 
+    if CAMPAIGN == "mc23":
+        args.label += "_mc23"
+        print(f"[campaign] mc23: reading the ntuple lists in {ntuple_base()}")
+        print("[campaign] Outputs take their sample name (mc23_13p6TeV_..., r17880 = PU200, r17879 = PU140) "
+              "from the input ntuple.")
     # Tag non-default pileup so PU140 logs/itemdata/sub files don't collide with PU200.
     if args.pu != 200:
         args.label += f"_PU{args.pu}"
+    if args.pu != 200 and CAMPAIGN == "mc21":
         print(f"[pileup] PU{args.pu}: reading inputs from {_NTUPLE_BASE_BY_PU[args.pu]}")
         print(f"[pileup] Outputs are tagged r16129 (PU140) instead of r16130 (PU200), "
               "so they sit alongside the PU200 ones without overwriting them.")
+    # Both productions write the same filenames (only the output directory differs), so the
+    # label keeps the uncalibrated logs/itemdata/sub files off the calibrated ones.
+    if args.uncalib:
+        args.label += "_uncalib"
+        print("[calibration] UNCALIBRATED WTACone jets: reading *JetsTree, writing to "
+              "outputNTuplesDev_METv4_UncalibJets (metOutputDir in metEmulation.cc)")
 
     # Tag a GEP JwoJ submission so its logs / itemdata / sub file sit beside a standard
     # submission's rather than overwriting them — the outputs already separate on the
@@ -434,6 +579,12 @@ def main():
 
     jobs = enumerate_jobs(log_dir, args.label)
     print(f"Total jobs (algorithm configs × input files): {len(jobs)}")
+
+    if args.fidx:
+        jobs = [j for j in jobs if j["fidx"] in args.fidx]
+        print(f"Limiting to input file index {args.fidx}: {len(jobs)} job(s) (--fidx)")
+        if not jobs:
+            sys.exit("[error] no job has these indices")
 
     if args.max_jobs > 0:
         jobs = jobs[:args.max_jobs]

@@ -16,9 +16,12 @@ pair indices, so:
   * any plot-time subset/order of pairs works against previously computed state.
 
 Usage:
-  python3 submit_largeRJetCompute.py [--dry-run] [--pairs-only] [--pu 140]
+  python3 submit_largeRJetCompute.py [--dry-run] [--pairs-only] [--pu 140] [--campaign mc21]
                                      [--select SUBSTR ...] [--n-jobs N] [--label STR]
 
+  --campaign C  mc23 (default) or mc21. mc23 ntuples are the file lists of make_ntuple_file_lists.sh and
+                the tagger outputs are looked up by the sample names of those lists; jobs get more memory,
+                the grid proxy and no 4 h limit (5.7x the mc21 background). "_mc23" is appended to the label.
   --select S    keep only pairs whose description or filename contains S. Repeatable;
                 entries are AND-ed, and '|' inside ONE entry gives OR-ed alternatives
                 (e.g. --select "_IOs_128_|_IOs_256_"). Same rule as lrj_plot_select_
@@ -27,7 +30,7 @@ Usage:
   --pairs-only  write ../analysis/largeRJetFilePairs.txt for a plot run, submit
                 nothing; warns for selected pairs whose state file is missing.
   --dry-run     print everything, write and submit nothing
-  --pu N        200 (r16130, default), 140 (r16129), or "both" = one list holding
+  --pu N        200 (mc21 r16130 / mc23 r17880, default), 140 (r16129 / r17879), or "both" = one list holding
                 BOTH pileups, which is what a PU140-vs-PU200 overlay needs
   --n-jobs N    background slices per config (default 1; >1 unproven, see splitPlan 5b)
   --label STR   study label: condor log dir + overlay output dir name
@@ -79,7 +82,7 @@ TAGGER_DIRS = {
     "all": "/data/larsonma/LargeRadiusJets/outputNTuplesDev_gjTowerSamples",
 }
 STATE_DIRS = {
-    "calibJets":       "/data/larsonma/LargeRadiusJets/largeRJetIntermediateState_CalibJets",
+    "calibJets":       "/data/larsonma/LargeRadiusJets/largeRJetIntermediateState_CalibJets_OverlapStudies",
     "towerEtCutFixed": "/data/larsonma/LargeRadiusJets/largeRJetIntermediateState_towerEtCutFixed",
     "all":             "/data/larsonma/LargeRadiusJets/largeRJetIntermediateState",
 }
@@ -98,6 +101,9 @@ JES_TOKENS = {"calibJets": "JES=calib", "towerEtCutFixed": "JES=uncalib", "all":
 # Signal samples to pair with each discovered configuration (only pairs whose signal
 # tagger output exists are kept, so listing a sample here is free).
 SIGNAL_STRINGS = ["ggF_hh_bbbb", "ttbar_allhad", "Zprime_ttbar_allhad_flatpT"]
+# Signals every configuration should have: a missing one gets a [WARNING] per selected config
+# (its emulation was never run), not the one-line [info] the optional samples get.
+NOMINAL_SIGNALS = ["ggF_hh_bbbb", "ttbar_allhad"]
 
 # Discovered configurations matching any of these substrings are dropped entirely
 # (e.g. one-off debug encodings). Checked against the config suffix.
@@ -119,14 +125,38 @@ SAMPLES = {
 }
 BACKGROUND_TAG = "mc21_14TeV_jj_JZ_e8557_s4422"
 
+# "mc23" (command-line default) or "mc21", set by --campaign. mc23 names are never written down here: they
+# come from the ntuple lists, PU<PU>/<SAMPLES subdirectory>/mc23_13p6TeV_<...>_DAOD_NTUPLE_GEP.txt.
+CAMPAIGN = "mc23"
+LIST_BASE_MC23 = Path(__file__).resolve().parent / "ntupleLists_mc23"
+
 # ---------------------------------------------------------------------------
 
 
-def discover_configs(pu: int, tagger_dir: str) -> list[str]:
-    """Config suffixes (everything after '<BACKGROUND_TAG>_<rtag>_', .root included)
+def sample_files(sample: str, pu: int):
+    """(tag, ntuple) of a SAMPLES entry or "background": tag = start of its tagger output names, up to and
+    including the r-tag; ntuple = path or glob for the pair list. None if an mc23 ntuple list is missing."""
+    if CAMPAIGN == "mc21":
+        base, rtag = NTUPLE_BASE_BY_PU[pu], RTAG_BY_PU[pu]
+        if sample == "background":
+            return (f"{BACKGROUND_TAG}_{rtag}",
+                    f"{base}/QCD_Dijet_JZ*_v4/mc21_14TeV_jj_JZ*_e8557_s4422_{rtag}_DAOD_NTUPLE_GEP.root")
+        subdir, mc_tag = SAMPLES[sample]
+        return f"{mc_tag}_{rtag}", f"{base}/{subdir}/{mc_tag}_{rtag}_DAOD_NTUPLE_GEP.root"
+    subdirs = [f"QCD_Dijet_JZ{i}_v4" for i in range(10)] if sample == "background" else [SAMPLES[sample][0]]
+    lists = [sorted((LIST_BASE_MC23 / f"PU{pu}" / d).glob("mc23_13p6TeV_*_DAOD_NTUPLE_GEP.txt")) for d in subdirs]
+    if any(len(l) != 1 for l in lists):
+        return None
+    tag, ntuple = lists[0][0].name.split("_DAOD_NTUPLE_GEP")[0], str(lists[0][0])
+    if sample == "background":   # tagger outputs pool the slices (_JZ_); the macro takes the ten lists as one glob
+        tag, ntuple = tag.replace("_JZ0_", "_JZ_"), ntuple.replace("_JZ0_", "_JZ*_")
+    return tag, ntuple
+
+
+def discover_configs(bkg_tag: str, tagger_dir: str) -> list[str]:
+    """Config suffixes (everything after '<bkg_tag>_', .root included)
     of every merged background tagger output at this pileup."""
-    rtag = RTAG_BY_PU[pu]
-    prefix = f"{BACKGROUND_TAG}_{rtag}_"
+    prefix = f"{bkg_tag}_"
     suffixes = []
     for f in sorted(glob.glob(f"{tagger_dir}/{prefix}*.root")):
         name = Path(f).name
@@ -158,20 +188,23 @@ def build_pairs(pu: int, tagger_dir: str, jes_token: str = ""):
     """(desc, sigNtuple, sigTagger, bkgNtuple, bkgTagger) per (config, signal) with an
     existing signal tagger; deterministic order: config suffix, then SIGNAL_STRINGS.
     jes_token (JES_TOKENS) is appended to each description when given."""
-    base, rtag = NTUPLE_BASE_BY_PU[pu], RTAG_BY_PU[pu]
+    files = {s: sample_files(s, pu) for s in ["background", *SIGNAL_STRINGS]}
+    for s in [s for s, f in files.items() if f is None]:
+        print(f"[{'error' if s == 'background' else 'WARNING'}] {s}: ntuple list(s) missing in {LIST_BASE_MC23}/PU{pu}"
+              f" (make_ntuple_file_lists.sh --pu {pu}, or --campaign mc21)")
+    if files["background"] is None:
+        sys.exit(1)
+    bkg_tag, bkg_ntuple = files["background"]
     pairs, missing_sig = [], []
-    for suffix in discover_configs(pu, tagger_dir):
-        bkg_tagger = f"{tagger_dir}/{BACKGROUND_TAG}_{rtag}_{suffix}"
-        bkg_ntuple = (f"{base}/QCD_Dijet_JZ*_v4/"
-                      f"mc21_14TeV_jj_JZ*_e8557_s4422_{rtag}_DAOD_NTUPLE_GEP.root")
-        for sig in SIGNAL_STRINGS:
-            subdir, mc_tag = SAMPLES[sig]
-            sig_tagger = f"{tagger_dir}/{mc_tag}_{rtag}_{suffix}"
-            if not Path(sig_tagger).exists():
-                missing_sig.append(f"{sig}: {Path(sig_tagger).name}")
-                continue
-            sig_ntuple = f"{base}/{subdir}/{mc_tag}_{rtag}_DAOD_NTUPLE_GEP.root"
+    for suffix in discover_configs(bkg_tag, tagger_dir):
+        bkg_tagger = f"{tagger_dir}/{bkg_tag}_{suffix}"
+        for sig in [s for s in SIGNAL_STRINGS if files[s]]:
+            sig_tag, sig_ntuple = files[sig]
+            sig_tagger = f"{tagger_dir}/{sig_tag}_{suffix}"
             desc = f"sample={sig} PU{pu} {describe(suffix)}" + (f" {jes_token}" if jes_token else "")
+            if not Path(sig_tagger).exists():
+                missing_sig.append((sig, desc, sig_tagger, bkg_tagger))
+                continue
             pairs.append((desc, sig_ntuple, sig_tagger, bkg_ntuple, bkg_tagger))
     return pairs, missing_sig
 
@@ -191,16 +224,18 @@ def select_pairs(pairs, selects):
     study is normally carved here and then mirrored in largeRJetPlot.C."""
     if not selects:
         return pairs
-    def keep(p):
-        haystack = p[0] + " " + p[2] + " " + p[4]
-        return all(any(alt and alt in haystack for alt in s.split("|")) for s in selects)
-    return [p for p in pairs if keep(p)]
+    return [p for p in pairs if matches_select(p[0] + " " + p[2] + " " + p[4], selects)]
+
+
+def matches_select(haystack, selects):
+    """--select rule on one string: entries AND-ed, '|' alternatives OR-ed."""
+    return all(any(alt and alt in haystack for alt in s.split("|")) for s in selects)
 
 
 def write_pairs_file(pairs, pu, label, dry_run, dest: Path = None):
     lines = [
         f"# Generated by submit_largeRJetCompute.py on {datetime.now():%Y-%m-%d %H:%M:%S}",
-        f"# --pu {pu}  label: {label}",
+        f"# --pu {pu}  label: {label}" + (f"  campaign: {CAMPAIGN}" if CAMPAIGN != "mc21" else ""),
         "# Read by largeRJetCompute.C / largeRJetPlot.C. Regenerate (with --pairs-only",
         "# and --select filters) rather than hand-editing.",
         f"overlaydir overlayMultipleFiles/largeRJet_{label}/",
@@ -225,9 +260,15 @@ def make_submit_file(compute_jobs, n_jobs, label, log_dir, pairs_path):
         f"executable            = {WRAPPER}",
         "universe              = vanilla",
         "request_cpus          = 1",
-        "request_memory        = 8192",
-        "request_disk          = 2048",
-        '+queue                = "short"',
+        *(["request_memory        = 8192",
+           "request_disk          = 2048",
+           '+queue                = "short"'] if CAMPAIGN == "mc21" else
+          # mc21 jobs: 1.1M background events, 38-54 min, 2.3-2.7 GB. mc23 has 6.3M: ~3.6-5 h, up to ~13 GB
+          # if all of that memory is per event. Lower the request once the first job's log shows the real use.
+          ["request_memory        = 16384",
+           "request_disk          = 2048",
+           "use_x509userproxy     = true",
+           "x509userproxy         = /home/larsonma/x509proxy"]),
         "getenv                = false",
         "",
         # Per-submission SNAPSHOT, not the shared analysis/largeRJetFilePairs.txt: jobs read
@@ -253,6 +294,7 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dry-run",    action="store_true")
     ap.add_argument("--pairs-only", action="store_true")
+    ap.add_argument("--campaign", default="mc23", choices=("mc23", "mc21"))
     ap.add_argument("--select", action="append", default=[], metavar="SUBSTR")
     # "both" puts PU140 AND PU200 pairs in ONE list, which is what a cross-pileup
     # overlay needs: the plot stage labels mixed runs "<PU> = 140, 200" and appends
@@ -278,7 +320,8 @@ def main():
                     help="explicit tagger output directory; overrides --production")
     args = ap.parse_args()
 
-    global TAGGER_DIR, STATE_DIR
+    global TAGGER_DIR, STATE_DIR, CAMPAIGN
+    CAMPAIGN = args.campaign
     # (tagger directory, description token) for every production discovered into this list
     if args.tagger_dir:
         TAGGER_DIR = args.tagger_dir.rstrip("/")
@@ -302,18 +345,29 @@ def main():
             sys.exit(1)
         print(f"[tagger] discovering configurations from {tagger_dir}")
 
-    label = args.label or f"{datetime.now():%Y%m%d_%H%M%S}"
+    label = (args.label or f"{datetime.now():%Y%m%d_%H%M%S}") + ("_mc23" if CAMPAIGN == "mc23" else "")
     pu_list = [140, 200] if args.pu == "both" else [int(args.pu)]
     pairs, missing_sig = [], []
     for tagger_dir, jes_token in sources:
         for _pu in pu_list:
             _p, _m = build_pairs(_pu, tagger_dir, jes_token)
             pairs += _p; missing_sig += _m
-    if missing_sig:
-        print(f"[info] {len(missing_sig)} (config, signal) combination(s) skipped —"
+    # missing_sig: (signal, description, expected signal tagger, background tagger)
+    optional = [m for m in missing_sig if m[0] not in NOMINAL_SIGNALS]
+    if optional:
+        print(f"[info] {len(optional)} optional (config, signal) combination(s) skipped —"
               " no signal tagger output on disk. First few:")
-        for m in missing_sig[:5]:
-            print(f"       {m}")
+        for sig, _desc, sig_tagger, _bkg in optional[:5]:
+            print(f"       {sig}: {Path(sig_tagger).name}")
+    # Nominal signals: every missing one inside the --select, so a study never drops one silently
+    for sig, desc, sig_tagger, bkg_tagger in missing_sig:
+        if sig not in NOMINAL_SIGNALS:
+            continue
+        if args.select and not matches_select(desc + " " + sig_tagger + " " + bkg_tagger, args.select):
+            continue
+        print(f"[WARNING] nominal signal missing, no pair: {desc}\n"
+              f"          expected {sig_tagger}\n"
+              f"          run its jet-tagger emulation (signal only; the background exists)")
     n_before = len(pairs)
     pairs = select_pairs(pairs, args.select)
     if args.select:
@@ -321,7 +375,7 @@ def main():
     if not pairs:
         print("No pairs survive discovery + --select filters."); sys.exit(1)
 
-    print(f"=== {len(pairs)} pair(s) discovered, PU{args.pu} ===")
+    print(f"=== {len(pairs)} pair(s) discovered, {CAMPAIGN} PU{args.pu} ===")
     for i, (desc, *_r) in enumerate(pairs):
         print(f"  pair {i}: {desc}")
 

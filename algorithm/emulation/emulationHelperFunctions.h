@@ -193,6 +193,22 @@ inline std::string applyPileupTags(std::string path, unsigned int pileup) {
     return path;
 }
 
+// mc23 ntuples carry their sample name (HERNTupler.C makeOutputFileNameMC23), so for those inputs the output is
+// <outputDir>mc23_13p6TeV_<process>_<tags>_<config>: the sample part comes from the input file, not from the
+// signalString table below, and new samples need no entry there. JZ<n> becomes JZ: the slices share one output
+// name and are told apart by _file<N>, as for mc21. firstConfigTag is where <config> starts in outputPath.
+// Inputs without an mc23 name leave outputPath as it is.
+inline std::string applyMC23SampleTag(const std::string& outputPath, const std::string& inputPath, const std::string& outputDir, const std::string& firstConfigTag) {
+    const size_t start  = inputPath.rfind("mc23_13p6TeV_");
+    const size_t end    = inputPath.rfind("DAOD_NTUPLE_GEP");
+    const size_t config = outputPath.rfind(firstConfigTag);
+    if (start == std::string::npos || end == std::string::npos || end < start || config == std::string::npos) return outputPath;
+    std::string sample = inputPath.substr(start, end - start);
+    const size_t jz = sample.find("_JZ");
+    if (jz != std::string::npos) sample.erase(jz + 3, 1);
+    return outputDir + sample + outputPath.substr(config);
+}
+
 // Returns input NTuple file name given parameters
 std::string makeInputFileName(bool signalBool, std::string signalString,
                               std::string inputRootFilePath = "/home/larsonma/GEPHadronicEventReconstruction/data/inputNTuples/",

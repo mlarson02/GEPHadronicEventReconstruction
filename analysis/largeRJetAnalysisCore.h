@@ -193,6 +193,11 @@ const std::string lrj_tagger_dir_ = use_calibrated_wtacone_jets_ ?
 const bool lrj_use_unmerged_inputs_    = false;
 const int  lrj_tagger_inputs_per_file_ = 1;
 
+// GEP-only ntuples have no AOD g/jFEX jet trees: true = read each absent one from an independent chain
+// over its resim twin (ChainSource::GetIndependent), so the AOD-named code (jFEX subjets, event displays,
+// AOD-vs-resim overlays) runs on resim; those overlays then show resim twice. jFEX LRJ has no twin -> empty.
+const bool lrj_aod_fex_from_resim_ = true;
+
 // PER-PAIR production. The constant above now only sets the hardcoded fallback lists; each pair's
 // production is read off its tagger path at the top of the file-pair loop, and picks that pair's
 // WTACone jet trees and state directory. That is what lets one pair list hold BOTH productions
@@ -203,7 +208,7 @@ struct LRJProduction { std::string taggerDir, stateDir; bool calibrated; };
 inline const std::vector<LRJProduction>& lrjProductions() {
     static const std::vector<LRJProduction> kProductions = {
         {"/outputNTuplesDev_CalibJets/",
-         "/data/larsonma/LargeRadiusJets/largeRJetIntermediateState_CalibJets/",       true},
+         "/data/larsonma/LargeRadiusJets/largeRJetIntermediateState_CalibJets_OverlapStudies/", true},
         {"/outputNTuplesDev_gjTowerSamples_towerEtCutFixed/",
          "/data/larsonma/LargeRadiusJets/largeRJetIntermediateState_towerEtCutFixed/", false},
         {"/outputNTuplesDev_gjTowerSamples/",
@@ -454,13 +459,15 @@ inline void DebugRootErrorHandler(Int_t level, Bool_t abortBool,
 int gPileup = 200;
 
 // Is this a PU140 path? Two conventions are recognised:
-//   * the reconstruction tag in the file name — r16129 = PU140, r16130 = PU200.
+//   * the reconstruction tag in the file name — r16129 = PU140, r16130 = PU200
+//     (mc23: r17879 = PU140, r17880 = PU200).
 //     This is the primary differentiator: HERNTupler stamps it into the ntuple
 //     names and the emulation carries it through to its own outputs, which land
 //     in the same directory for both pileup scenarios.
 //   * a PU140 / pu140 / _140 marker in the path, e.g. the ntuples_PU140 directory.
 bool IsPU140Path(const std::string& path) {
     return path.find("r16129") != std::string::npos ||
+           path.find("r17879") != std::string::npos ||
            path.find("PU140")  != std::string::npos ||
            path.find("pu140")  != std::string::npos ||
            path.find("_140")   != std::string::npos;
@@ -470,6 +477,7 @@ bool IsPU140Path(const std::string& path) {
 // sum-of-weights convention in HERNTupler.C). Detect from any input path.
 void SetPileupFromPath(const std::string& path) {
     gPileup = IsPU140Path(path) ? 140 : 200;
+    SetSqrtSFromPath(path);
 }
 
 // Same convention as SetPileupFromPath, but returns the value instead of setting the
@@ -501,8 +509,8 @@ void DrawATLASLabel(double x = 0.20, double /*y*/ = 0.88, const char* status = "
     // gPileup <= 0 is the sentinel for a canvas carrying BOTH pileup scenarios (set when the
     // run overlays PU140 and PU200 files — see overlayMixesPileup): quote both rather than
     // whichever file happened to be processed last.
-    e.DrawLatex(x, yInfo, gPileup > 0 ? Form("#sqrt{s} = 14 TeV, #LTPU#GT = %d", gPileup)
-                                      : Form("#sqrt{s} = 14 TeV, #LTPU#GT = 140, 200"));
+    e.DrawLatex(x, yInfo, gPileup > 0 ? Form("#sqrt{s} = %s TeV, #LTPU#GT = %d", sqrt_s_label_.c_str(), gPileup)
+                                      : Form("#sqrt{s} = %s TeV, #LTPU#GT = 140, 200", sqrt_s_label_.c_str()));
 }
 
 int colors[] = {            // colorblind-friendly Petroff 10-color palette
@@ -556,6 +564,515 @@ std::map<std::string, std::string> buildLegendMap() {
     return m;
 }
 std::map<std::string, std::string> legendMap = buildLegendMap();
+
+// --- Fixed-rate selections: small-R triggers on UNCALIBRATED WTA cone jets vs the LRJ triggers ---
+// Single jet @ 25 kHz, 4th jet @ 100 kHz, H_T @ 50 kHz and an asymmetric 3-jet selection, one plot set per
+// cone-jet variant.
+const int   n_fixed_rate_cone_variants_ = 2;
+const char* fixed_rate_cone_variant_names_[n_fixed_rate_cone_variants_] = { "NoSK", "EtaSK" };
+// H_T jet threshold for the uncalibrated cone jets [GeV]; it is in the state histogram and cache branch names,
+// so state made with another value is detected rather than silently reused
+const double ht_uncalib_jet_min_et_ = 15.0;
+// Asymmetric 3-jet thresholds are optimized per pair for maximum signal efficiency at this background rate
+const double asym_3jet_max_rate_hz_ = 100e3;
+// Earlier thresholds (leading, subleading, 3rd-leading E_T [GeV], derived for <PU> = 140), printed for reference only
+const double asym_3jet_pu140_thresholds_gev_[3] = { 31.0, 19.0, 9.0 };
+// Truth H_T: sum of AntiKt4TruthDressedWZ jet E_T above this [GeV], all eta
+const double truth_ht_jet_min_et_ = 15.0;
+// Boosted offline selection (SoftDrop UFOCSSK LRJs) for the 40 kHz LRJ trigger comparison [GeV]
+const double boosted_lead_et_min_gev_ = 450.0;
+const double boosted_subl_et_min_gev_ = 250.0;
+const double boosted_mass_min_gev_    = 50.0;   // on both LRJs
+// Five-category (subjet-based) scan: threshold bins of the per-category E_T histograms over 0-500 GeV. Background
+// halves are compute-stage state, so a change needs a compute re-run (the registry's binning tripwire stops the plot)
+const int    subjet_scan_nbins_ = 100;   // 5 GeV; was 50 (10 GeV)
+// Plateau-optimized subjet-based selections: efficiency floor, and the minimum signal events per merged offline E_T bin
+const double subjet_plateau_eff_min_        = 0.95;
+const double subjet_plateau_min_bin_events_ = 100.0;
+
+inline bool passAsym3Jet(double et1, double et2, double et3, const double thr[3]) {
+    return et1 >= thr[0] && et2 >= thr[1] && et3 >= thr[2];
+}
+
+// Asymmetric 3-jet thresholds (integer GeV, all >= 1 so three jets are required) maximizing signal efficiency at
+// background rate <= maxRateHz, from per-event descending E_T and per-event background rate weights [Hz]. Each
+// axis is scanned only up to the cut where that jet alone reaches maxRateHz: any higher cut can be relaxed to it
+// without exceeding maxRateHz or losing efficiency.
+struct Asym3JetOpt { double thr[3] = { -1.0, -1.0, -1.0 }; double eff = 0.0, rate = 0.0; bool found = false; };
+inline Asym3JetOpt OptimizeAsym3Jet(const std::vector<std::array<double, 4>>& sigEt, size_t nSig,
+                                    const std::vector<std::array<double, 4>>& bkgEt, const std::vector<double>& bkgW,
+                                    double maxRateHz) {
+    Asym3JetOpt best;
+    if (nSig == 0 || nSig > sigEt.size() || bkgEt.size() != bkgW.size()) return best;
+    const int kMaxGeV = 1000;
+    auto bin = [](double et, int n) { return std::min((int)std::floor(std::max(et, 0.0)), n - 1); };
+    int n[3];
+    for (int k = 0; k < 3; ++k) {
+        std::vector<double> h(kMaxGeV + 1, 0.0);
+        for (size_t e = 0; e < bkgEt.size(); ++e)
+            if (bkgW[e] != 0.0) h[bin(bkgEt[e][k], kMaxGeV + 1)] += bkgW[e];
+        int t = kMaxGeV;
+        double cum = 0.0;
+        for (int i = kMaxGeV; i >= 0; --i) {
+            cum += h[i];
+            if (cum > maxRateHz) break;
+            t = i;
+        }
+        n[k] = t + 1;   // cells 0..t, the last one holding E_T >= t
+    }
+    const size_t nCells = (size_t)n[0] * n[1] * n[2];
+    if (nCells > 50000000) {
+        std::cerr << "[fixedRate] asymmetric 3-jet scan grid too large (" << n[0] << " x " << n[1] << " x " << n[2] << "), skipped\n";
+        return best;
+    }
+    auto idx = [&](int a, int b, int c) { return ((size_t)a * n[1] + b) * n[2] + c; };
+    std::vector<double> S(nCells, 0.0), B(nCells, 0.0);
+    for (size_t e = 0; e < nSig; ++e)
+        S[idx(bin(sigEt[e][0], n[0]), bin(sigEt[e][1], n[1]), bin(sigEt[e][2], n[2]))] += 1.0;
+    for (size_t e = 0; e < bkgEt.size(); ++e)
+        if (bkgW[e] != 0.0) B[idx(bin(bkgEt[e][0], n[0]), bin(bkgEt[e][1], n[1]), bin(bkgEt[e][2], n[2]))] += bkgW[e];
+    // Suffix sums along each axis: cell (a, b, c) becomes the total over cells >= (a, b, c)
+    for (std::vector<double>* V : { &S, &B }) {
+        for (int a = 0; a < n[0]; ++a) for (int b = 0; b < n[1]; ++b) for (int c = n[2] - 2; c >= 0; --c) (*V)[idx(a, b, c)] += (*V)[idx(a, b, c + 1)];
+        for (int a = 0; a < n[0]; ++a) for (int c = 0; c < n[2]; ++c) for (int b = n[1] - 2; b >= 0; --b) (*V)[idx(a, b, c)] += (*V)[idx(a, b + 1, c)];
+        for (int b = 0; b < n[1]; ++b) for (int c = 0; c < n[2]; ++c) for (int a = n[0] - 2; a >= 0; --a) (*V)[idx(a, b, c)] += (*V)[idx(a + 1, b, c)];
+    }
+    // Leading >= subleading >= 3rd, so only ordered cuts are distinct
+    double bestS = -1.0;
+    for (int a = 1; a < n[0]; ++a)
+        for (int b = 1; b <= std::min(a, n[1] - 1); ++b)
+            for (int c = 1; c <= std::min(b, n[2] - 1); ++c) {
+                const size_t i = idx(a, b, c);
+                if (B[i] > maxRateHz) continue;
+                if (S[i] > bestS || (S[i] == bestS && B[i] < best.rate)) {
+                    bestS = S[i];
+                    best.rate = B[i];
+                    best.thr[0] = a; best.thr[1] = b; best.thr[2] = c;
+                }
+            }
+    best.found = bestS >= 0.0;
+    if (best.found) best.eff = bestS / nSig;
+    return best;
+}
+
+// Legend over the frame region (fx1, fy1)-(fx2, fy2), given as fractions of the frame, in nCols columns filled
+// row by row (nCols = 0: one or two, whichever gives the larger text), with the text sized to fit the widest label,
+// the header and the row height (as the legendFit option of DrawTurnOnWithRatio). The frame top is taken where
+// DrawATLASLabel puts it (0.86). Call after the frame is drawn.
+struct FittedLegendEntry { TObject* obj; TString label; TString opt; };
+inline TLegend* DrawFittedLegend(const std::vector<FittedLegendEntry>& entries, const TString& header,
+                                 double fx1, double fy1, double fx2, double fy2, int nCols = 2) {
+    gPad->Update();
+    const double frameL = gPad->GetLeftMargin(),   frameR = 1.0 - gPad->GetRightMargin();
+    const double frameB = gPad->GetBottomMargin(), frameT = 1.0 - std::max<double>(gPad->GetTopMargin(), 0.14);
+    const double pad = 0.012;   // clears the tick marks
+    const double x1 = frameL + fx1 * (frameR - frameL) + pad, x2 = frameL + fx2 * (frameR - frameL) - pad;
+    const double y1 = frameB + fy1 * (frameT - frameB) + pad, y2 = frameB + fy2 * (frameT - frameB) - pad;
+    const double padWpx = gPad->GetWw() * gPad->GetAbsWNDC(), padHpx = gPad->GetWh() * gPad->GetAbsHNDC();
+    const double sizeToY = std::min(padWpx, padHpx) / padHpx;   // text size -> NDC height
+    const double probeSize = 0.05;
+    TLatex probe; probe.SetTextFont(gStyle->GetLegendFont()); probe.SetTextSize(probeSize);
+    auto widthPerSize = [&](const TString& s) {
+        if (s.IsNull()) return 0.0;
+        probe.SetTitle(s);
+        UInt_t w = 0, h = 0;
+        probe.GetBoundingBox(w, h);
+        return (w / padWpx) / probeSize;
+    };
+    double labelW = 0.0;
+    for (const auto& e : entries) labelW = std::max(labelW, widthPerSize(e.label));
+    const double headerW = widthPerSize(header);
+    const double margin  = 0.12;
+    auto sizeFor = [&](int cols) {
+        const int nRows = (int)((entries.size() + cols - 1) / cols) + (header.IsNull() ? 0 : 1);
+        double s = 0.75 * ((y2 - y1) / std::max(1, nRows)) / sizeToY;
+        if (labelW > 0.0)  s = std::min(s, 0.95 * (1.0 - margin) * ((x2 - x1) / cols) / labelW);
+        if (headerW > 0.0) s = std::min(s, 0.95 * (x2 - x1) / headerW);
+        return std::max(std::min(s, 0.035), 0.010);
+    };
+    const int cols = nCols > 0 ? nCols : (sizeFor(2) >= sizeFor(1) ? 2 : 1);
+    const double size = sizeFor(cols);
+    TLegend* leg = new TLegend(x1, y1, x2, y2);
+    leg->SetBorderSize(0); leg->SetFillStyle(0);
+    leg->SetNColumns(cols);
+    leg->SetMargin(margin);
+    leg->SetTextSize(size);
+    if (!header.IsNull()) leg->SetHeader(header);
+    for (const auto& e : entries) leg->AddEntry(e.obj, e.label, e.opt);
+    leg->Draw();
+    return leg;
+}
+
+// --- Fixed-rate menu: the seven selections and the overlap accounting ---
+// Selection index: 0 single jet, 1 4th jet, 2 H_T, 3 asymmetric 3-jet (uncalibrated cone jets), 4 lead LRJ E_T,
+// 5 subjet-based (jet tagger LRJs), 6 gFEX (resim) leading LRJ E_T
+const int n_fixed_rate_trigs_ = 7;
+// Menus for the unique-rate accounting: the four small-R selections plus one LRJ selection each
+const int         n_fixed_rate_menus_ = 3;
+const int         fixed_rate_menu_lrj_sel_[n_fixed_rate_menus_] = { 4, 5, 6 };
+const char*       fixed_rate_menu_tag_[n_fixed_rate_menus_]     = { "menuLeadLRJEt", "menuSubjetBased", "menuGFexLRJ" };
+const char*       fixed_rate_menu_name_[n_fixed_rate_menus_]    = { "small-R + lead. LRJ", "small-R + subjet-based", "small-R + gFEX LRJ" };
+inline unsigned   fixedRateMenuMask(int m) { return 0x0Fu | (1u << fixed_rate_menu_lrj_sel_[m]); }
+struct FixedRateCuts {
+    double thrLead = -1.0, thr4th = -1.0, thrHT = -1.0, thrLRJ = -1.0, thrGFex = -1.0;   // < 0 or NaN: selection off
+    double asym[3] = { -1.0, -1.0, -1.0 };
+    bool   asymOn  = false;
+    double subj[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };   // subjet-based cut per category; category 1 is disabled
+    bool   subjOn  = false;
+};
+struct FixedRateEvent {
+    std::array<double, 4> et{};   // four leading uncalibrated cone-jet E_T
+    double ht = 0.0, lead = 0.0, subl = 0.0;   // cone H_T, tagger leading / subleading LRJ E_T
+    double gfex = 0.0;                         // gFEX (resim) leading LRJ E_T
+    unsigned int nLead = 0, nSubl = 0;         // tagger subjet counts
+};
+inline bool fixedRatePass(int i, const FixedRateCuts& c, const FixedRateEvent& ev) {
+    switch (i) {
+        case 0: return c.thrLead >= 0.0 && ev.et[0] >= c.thrLead;
+        case 1: return c.thr4th  >= 0.0 && ev.et[3] >= c.thr4th;
+        case 2: return c.thrHT   >= 0.0 && ev.ht    >= c.thrHT;
+        case 3: return c.asymOn && passAsym3Jet(ev.et[0], ev.et[1], ev.et[2], c.asym);
+        case 4: return c.thrLRJ  >= 0.0 && ev.lead  >= c.thrLRJ;
+        case 5:   // categories as in the 40 kHz subjet-based turn-on
+            if (!c.subjOn) return false;
+            if (ev.nLead == 1 && ev.nSubl == 1) return ev.lead >= c.subj[0];
+            if (ev.nLead >= 2 && ev.nSubl <= 1) return ev.lead >= c.subj[2];
+            if (ev.nLead <= 1 && ev.nSubl >= 2) return ev.subl >= c.subj[3];
+            if (ev.nLead >= 2 && ev.nSubl >= 2) return ev.subl >= c.subj[4];
+            return false;
+        case 6: return c.thrGFex >= 0.0 && ev.gfex >= c.thrGFex;
+    }
+    return false;
+}
+inline unsigned fixedRatePassMask(const FixedRateCuts& c, const FixedRateEvent& ev) {
+    unsigned m = 0;
+    for (int i = 0; i < n_fixed_rate_trigs_; ++i) if (fixedRatePass(i, c, ev)) m |= 1u << i;
+    return m;
+}
+
+// Unique-rate shares: cuts giving each selection in menuMask a unique rate (accepted by no other selection in menuMask)
+// equal to target[i] [Hz]. Gauss-Seidel sweeps from the independent cuts `start`. The 1D cuts are solved exactly from
+// the uncovered background events; the asymmetric and subjet-based cuts keep their shape and are scaled by one factor
+// each. Every update can only loosen a cut, so the sweeps settle; a selection that reaches its loosest cut without
+// its target unique rate is flagged saturated. Overlapping events are charged to no selection, so the menu OR rate
+// comes out above the summed targets.
+struct FixedRateOverlapResult {
+    FixedRateCuts cuts;
+    double lambdaAsym = 1.0, lambdaSubj = 1.0;
+    int sweeps = 0;
+    bool converged = false;
+    unsigned saturated = 0;
+};
+inline FixedRateOverlapResult SolveUniqueRateShares(const FixedRateCuts& start, const double target[], unsigned menuMask,
+                                                    const std::vector<FixedRateEvent>& ev, const std::vector<double>& w,
+                                                    int maxSweeps = 100) {
+    FixedRateOverlapResult res;
+    res.cuts = start;
+    const size_t n = std::min(ev.size(), w.size());
+    std::vector<unsigned char> mask(n);
+    for (size_t e = 0; e < n; ++e) mask[e] = (unsigned char)(fixedRatePassMask(res.cuts, ev[e]) & menuMask);
+    const double floorGeV = 1.0;   // loosest 1D / asymmetric cut: the object has to exist
+    // 1D cut of selection i (0, 1, 2, 4, 6)
+    auto cutRef = [](FixedRateCuts& c, int i) -> double& {
+        return (i == 0) ? c.thrLead : (i == 1) ? c.thr4th : (i == 2) ? c.thrHT : (i == 4) ? c.thrLRJ : c.thrGFex;
+    };
+    FixedRateCuts startCopy = start;
+    std::vector<size_t> unc;
+    std::vector<std::pair<double, double>> xs;   // uncovered events: (value, weight)
+    for (int sweep = 1; sweep <= maxSweeps; ++sweep) {
+        double maxChange = 0.0;
+        unsigned saturated = 0;
+        for (int i = 0; i < n_fixed_rate_trigs_; ++i) {
+            const unsigned bit = 1u << i;
+            if (!(menuMask & bit)) continue;
+            if ((i == 3 && !start.asymOn) || (i == 5 && !start.subjOn)) continue;
+            if (i != 3 && i != 5 && !(cutRef(startCopy, i) >= 0.0)) continue;
+            unc.clear();
+            for (size_t e = 0; e < n; ++e)
+                if (w[e] != 0.0 && !(mask[e] & (menuMask & ~bit))) unc.push_back(e);
+            if (i == 3 || i == 5) {
+                double& lambda = (i == 3) ? res.lambdaAsym : res.lambdaSubj;
+                FixedRateCuts trial = res.cuts;
+                auto setScale = [&](FixedRateCuts& c, double l) {
+                    if (i == 3) for (int k = 0; k < 3; ++k) c.asym[k] = std::max(floorGeV, l * start.asym[k]);
+                    else        for (int k = 0; k < 5; ++k) c.subj[k] = l * start.subj[k];
+                };
+                auto uniqueRate = [&](double l) {
+                    setScale(trial, l);
+                    double u = 0.0;
+                    for (size_t e : unc) if (fixedRatePass(i, trial, ev[e])) u += w[e];
+                    return u;
+                };
+                double lambdaNew = 0.0;
+                if (uniqueRate(0.0) <= target[i]) saturated |= bit;
+                else {
+                    double lo = 0.0, hi = 2.0;
+                    for (int it = 0; it < 40; ++it) {
+                        const double mid = 0.5 * (lo + hi);
+                        if (uniqueRate(mid) > target[i]) lo = mid; else hi = mid;
+                    }
+                    lambdaNew = hi;
+                }
+                maxChange = std::max(maxChange, std::fabs(lambdaNew - lambda));
+                lambda = lambdaNew;
+                setScale(res.cuts, lambda);
+            } else {
+                xs.clear();
+                for (size_t e : unc) {
+                    const FixedRateEvent& x = ev[e];
+                    const double val = (i == 0) ? x.et[0] : (i == 1) ? x.et[3] : (i == 2) ? x.ht : (i == 4) ? x.lead : x.gfex;
+                    if (val >= floorGeV) xs.emplace_back(val, w[e]);
+                }
+                std::sort(xs.begin(), xs.end(),
+                          [](const std::pair<double, double>& a, const std::pair<double, double>& b) { return a.first > b.first; });
+                // Loosest cut keeping the unique rate <= target: the uncovered events down to index k pass
+                double cum = 0.0;
+                long k = -1;
+                for (size_t j = 0; j < xs.size(); ++j) {
+                    if (cum + xs[j].second > target[i]) break;
+                    cum += xs[j].second;
+                    k = (long)j;
+                }
+                double thr = floorGeV;
+                if (k == (long)xs.size() - 1) saturated |= bit;
+                else {
+                    while (k >= 0 && xs[k].first == xs[k + 1].first) --k;   // a tie at the cut would let the next event in
+                    thr = (k >= 0) ? xs[k].first : std::nextafter(xs[0].first, std::numeric_limits<double>::infinity());
+                }
+                double& cut = cutRef(res.cuts, i);
+                maxChange = std::max(maxChange, std::fabs(thr - cut) / 100.0);   // GeV cuts compared in units of 100 GeV
+                cut = thr;
+            }
+            for (size_t e = 0; e < n; ++e)
+                mask[e] = (unsigned char)((mask[e] & ~bit) | (fixedRatePass(i, res.cuts, ev[e]) ? bit : 0u));
+        }
+        res.sweeps = sweep;
+        res.saturated = saturated;
+        if (sweep % 10 == 0)
+            std::cout << "[fixedRate] unique-rate shares: sweep " << sweep << ", largest change " << maxChange << "\n" << std::flush;
+        if (maxChange < 1e-5) { res.converged = true; break; }
+    }
+    return res;
+}
+// Four highest E_T of a jet collection, descending; 0 where the event has fewer jets
+inline std::array<double, 4> leadingFourEt(const std::vector<double>& et) {
+    std::array<double, 4> top = { 0.0, 0.0, 0.0, 0.0 };
+    for (double e : et) {
+        for (int k = 0; k < 4; ++k) {
+            if (e <= top[k]) continue;
+            for (int m = 3; m > k; --m) top[m] = top[m - 1];
+            top[k] = e;
+            break;
+        }
+    }
+    return top;
+}
+
+// --- HLT large-R jets behind the 40 kHz L1 seeds ---
+// HLT_AntiKt10EMPFlowCSSKSoftDropBeta100Zcut10Jets_jes_ftf: HERNTupler hltAntiKt10EMPFlowCSSKSoftDropJetsTree, E_T-sorted
+const double hlt_lrj_rate_hz_      = 500.0;   // HLT LRJ rate allocation, L1 && HLT
+const std::vector<double> hlt_lrj_rate_scan_hz_ = { 500.0, 1000.0, 2000.0, 5000.0 };   // HLT budget scan; hlt_lrj_rate_hz_ keeps hltLRJ/
+const double hlt_lrj_mass_min_gev_ = 35.0;    // mass cut of the mass HLT selections; in the cache branch names
+// Lowest offline cuts per chain: SoftDrop UFOCSSK lead. > A, subl. > B, both m > boosted_mass_min_gev_, on this grid, with
+// the chain's signal efficiency over those offline-selected events >= hlt_ana_trig_eff_min_ (points with fewer than
+// hlt_ana_min_events_ of them are not resolved)
+const double hlt_ana_trig_eff_min_  = 0.99;
+const double hlt_ana_grid_min_gev_  = 100.0;
+const double hlt_ana_grid_max_gev_  = 1000.0;
+const double hlt_ana_grid_step_gev_ = 10.0;
+const double hlt_ana_min_events_    = 100.0;
+// HLT LRJ response: nearest HLT LRJ to the leading offline SoftDrop LRJ
+const double hlt_match_dr_max_        = 0.75;
+const double hlt_resp_off_min_et_gev_ = 250.0;
+
+// Per-event HLT and offline SoftDrop LRJ quantities: background cache branches and plot-side arrays. E_T and mass -1, eta
+// -99 when the jet is absent; *EtMass = leading / subleading E_T among HLT LRJs with m > hlt_lrj_mass_min_gev_
+enum HltLRJVar { kHltLeadEt, kHltSublEt, kHltLeadMass, kHltSublMass, kHltLeadEta, kHltSublEta, kHltLeadEtMass, kHltSublEtMass,
+                 kOffSDLeadEt, kOffSDSublEt, kOffSDLeadMass, kOffSDSublMass, kNHltLRJVars };
+inline double hltLRJVarDefault(int v) { return (v == kHltLeadEta || v == kHltSublEta) ? -99.0 : -1.0; }
+inline TString hltLRJCacheBranch(int v) {
+    static const char* base[kNHltLRJVars] = { "hltLRJLeadEt", "hltLRJSublEt", "hltLRJLeadMass", "hltLRJSublMass", "hltLRJLeadEta",
+                                              "hltLRJSublEta", "hltLRJLeadEtM", "hltLRJSublEtM", "offlineSDLeadEt", "offlineSDSublEt",
+                                              "offlineSDLeadMass", "offlineSDSublMass" };
+    if (v == kHltLeadEtMass || v == kHltSublEtMass) return TString::Format("%s%.0f", base[v], hlt_lrj_mass_min_gev_);
+    return base[v];
+}
+// HLT selections, each a threshold on one per-event quantity: single LRJ, single LRJ with mass, two LRJs with mass
+const int n_hlt_lrj_sels_ = 3;
+const int hlt_lrj_sel_var_[n_hlt_lrj_sels_] = { kHltLeadEt, kHltLeadEtMass, kHltSublEtMass };
+// L1 seeds, all at 40 kHz: none (HLT alone), GEP tagger lead. LRJ E_T, GEP subjet-based, gFEX (resim) lead. LRJ E_T
+const int   n_hlt_l1_seeds_ = 4;
+const char* hlt_l1_seed_tag_[n_hlt_l1_seeds_]  = { "noL1", "gepLeadLRJ", "gepSubjetBased", "gFexLeadLRJ" };
+const char* hlt_l1_seed_name_[n_hlt_l1_seeds_] = { "HLT only", "GEP lead. LRJ", "GEP subjet-based", "gFEX LRJ" };
+
+// One event's HLT entries of v (index HltLRJVar; offline entries untouched) from the E_T-sorted HLT LRJs
+inline void hltLRJFill(double* v, const std::vector<double>* et, const std::vector<double>* eta, const std::vector<double>* m) {
+    for (int k = kHltLeadEt; k <= kHltSublEtMass; ++k) v[k] = hltLRJVarDefault(k);
+    if (!et) return;
+    auto get = [](const std::vector<double>* x, size_t i, double d) { return (x && i < x->size()) ? x->at(i) : d; };
+    if (et->size() > 0) { v[kHltLeadEt] = et->at(0); v[kHltLeadMass] = get(m, 0, -1.0); v[kHltLeadEta] = get(eta, 0, -99.0); }
+    if (et->size() > 1) { v[kHltSublEt] = et->at(1); v[kHltSublMass] = get(m, 1, -1.0); v[kHltSublEta] = get(eta, 1, -99.0); }
+    int nMass = 0;
+    for (size_t i = 0; i < et->size() && nMass < 2; ++i) {
+        if (get(m, i, -1.0) <= hlt_lrj_mass_min_gev_) continue;
+        v[nMass == 0 ? kHltLeadEtMass : kHltSublEtMass] = et->at(i);
+        ++nMass;
+    }
+}
+
+// Lowest whole-GeV threshold t (pass: x >= t) whose passing events sum to <= targetHz, from (x, weight) of the events
+// eligible to pass (sorted here); 1 GeV when all of them fit. rateHz: the rate at t.
+inline double HltThrForRate(std::vector<std::pair<double, double>>& xw, double targetHz, double& rateHz) {
+    std::sort(xw.begin(), xw.end(),
+              [](const std::pair<double, double>& a, const std::pair<double, double>& b) { return a.first > b.first; });
+    double cum = 0.0, t = 1.0;
+    for (const auto& p : xw) {
+        if (p.first <= 0.0) break;
+        if (cum + p.second > targetHz) { t = std::floor(p.first) + 1.0; break; }
+        cum += p.second;
+    }
+    rateHz = 0.0;
+    for (const auto& p : xw) {
+        if (p.first < t) break;
+        rateHz += p.second;
+    }
+    return t;
+}
+
+// Offline cut frontier of one trigger: per subleading cut B on the grid lo, lo + step, ..., hi, the lowest leading cut A >= B
+// with trigger efficiency >= effMin over the offline-selected signal events (sel, lead. > A, subl. > B), counting only
+// points with >= minEvents of them. nPass: selected and passing at that point; best: the frontier point with the most.
+struct HltCutFrontier {
+    std::vector<double> subl, lead, nOff, nPass;
+    int best = -1;
+};
+inline HltCutFrontier HltOfflineCutFrontier(const std::vector<double>& offLead, const std::vector<double>& offSubl,
+                                            const std::vector<char>& sel, const std::vector<char>& pass,
+                                            double lo, double hi, double step, double effMin, double minEvents) {
+    HltCutFrontier f;
+    const int n = (int)std::lround((hi - lo) / step) + 1;   // cuts c_i = lo + i * step
+    if (n < 1) return f;
+    const int m = n + 1;
+    // Index of x = number of cuts below it, so the event passes cut i iff its index > i
+    auto index = [&](double x) { return std::max(0, std::min(n, (int)std::ceil((x - lo) / step - 1e-9))); };
+    std::vector<double> off((size_t)m * m, 0.0), pas((size_t)m * m, 0.0);
+    const size_t nEv = std::min(std::min(offLead.size(), offSubl.size()), std::min(sel.size(), pass.size()));
+    for (size_t e = 0; e < nEv; ++e) {
+        if (!sel[e]) continue;
+        const size_t c = (size_t)index(offLead[e]) * m + index(offSubl[e]);
+        off[c] += 1.0;
+        if (pass[e]) pas[c] += 1.0;
+    }
+    // Suffix sums: cell (a, b) -> events with lead. index >= a and subl. index >= b
+    for (std::vector<double>* V : { &off, &pas })
+        for (int a = m - 1; a >= 0; --a)
+            for (int b = m - 1; b >= 0; --b) {
+                double s = (*V)[(size_t)a * m + b];
+                if (a + 1 < m) s += (*V)[(size_t)(a + 1) * m + b];
+                if (b + 1 < m) s += (*V)[(size_t)a * m + b + 1];
+                if (a + 1 < m && b + 1 < m) s -= (*V)[(size_t)(a + 1) * m + b + 1];
+                (*V)[(size_t)a * m + b] = s;
+            }
+    for (int j = 0; j < n; ++j) {
+        for (int i = j; i < n; ++i) {
+            const size_t c = (size_t)(i + 1) * m + (j + 1);
+            if (off[c] < minEvents || pas[c] < effMin * off[c]) continue;
+            f.subl.push_back(lo + j * step);
+            f.lead.push_back(lo + i * step);
+            f.nOff.push_back(off[c]);
+            f.nPass.push_back(pas[c]);
+            if (f.best < 0 || f.nPass.back() > f.nPass[f.best]) f.best = (int)f.nPass.size() - 1;
+            break;
+        }
+    }
+    return f;
+}
+
+// --- Common turn-on drawing ---
+// Every turn-on goes through DrawLRJTurnOn: DrawTurnOnWithRatio with the axis to 1.4 and the legend fitted into the
+// band above efficiency 1, and the x axis to at most turnon_x_max_gev_ (or the caller's xCap). The template's
+// untouched 400 GeV default also becomes the cap.
+const double turnon_x_max_gev_    = 500.0;
+const double turnon_ht_x_max_gev_ = 1000.0;   // truth H_T turn-ons plateau higher than the E_T ones
+inline TCanvas* DrawLRJTurnOn(const std::vector<TurnOnCurve>& curves, TurnOnOpts opts, const TString& path,
+                              double xCap = turnon_x_max_gev_) {
+    TH1* first = nullptr;
+    for (const auto& c : curves) if (c.h) { first = c.h; break; }
+    if (!first) return nullptr;
+    const double hMax = first->GetXaxis()->GetXmax();
+    if (opts.xMax <= 0.0 || opts.xMax == 400.0 || opts.xMax > xCap) opts.xMax = std::min(xCap, hMax);
+    opts.yMax      = 1.4;
+    opts.legendFit = true;
+    if (opts.legendMargin == 0.25) opts.legendMargin = 0.10;
+    return DrawTurnOnWithRatio(curves, opts, path);
+}
+
+// Redraw a hand-made turn-on canvas through DrawLRJTurnOn, ratio to the first legend entry. Read off the canvas: the
+// curves (drawn TH1s, in legend order, with their legend labels, colors and markers), the filled "HIST" spectrum, the
+// axis titles and range, and the legend header, text-only entries and TLatex notes (shown as the header). A canvas
+// with no curve is saved as drawn.
+inline void SaveTurnOnCanvasWithRatio(TCanvas* c, const TString& path, const std::string& processLabel,
+                                      double xCap = turnon_x_max_gev_) {
+    std::vector<TH1*> drawnH;
+    TH1* spectrum = nullptr;
+    TLegend* leg = nullptr;
+    std::vector<std::string> notes;
+    TIter next(c->GetListOfPrimitives());
+    while (TObject* o = next()) {
+        TString opt = next.GetOption();
+        opt.ToUpper();
+        if (o->InheritsFrom(TLegend::Class())) { leg = (TLegend*)o; continue; }
+        if (o->InheritsFrom(TLatex::Class())) {   // DrawATLASLabel's own lines are redrawn by the template
+            const TString t = ((TLatex*)o)->GetTitle();
+            if (t != "ATLAS" && t != "Work in progress" && !t.BeginsWith("#sqrt{s}") && !t.IsNull()) notes.push_back(t.Data());
+            continue;
+        }
+        if (!o->InheritsFrom(TH1::Class()) || o->InheritsFrom(TH2::Class()) || opt.Contains("AXIS")) continue;
+        TH1* h = (TH1*)o;
+        if (opt.Contains("HIST") && h->GetFillStyle() != 0 && h->GetFillColor() != 0) { if (!spectrum) spectrum = h; continue; }
+        if (std::find(drawnH.begin(), drawnH.end(), h) == drawnH.end()) drawnH.push_back(h);
+    }
+    std::vector<TurnOnCurve> curves;
+    auto addCurve = [&](TH1* h, const std::string& label) {
+        TurnOnCurve tc;
+        tc.h = h; tc.label = label;
+        tc.color  = (h->GetMarkerColor() != 1) ? h->GetMarkerColor() : h->GetLineColor();
+        tc.marker = h->GetMarkerStyle();
+        curves.push_back(tc);
+    };
+    std::string header;
+    if (leg) {
+        if (leg->GetHeader()) header = leg->GetHeader();
+        TIter ne(leg->GetListOfPrimitives());
+        while (TLegendEntry* e = (TLegendEntry*)ne()) {
+            if (TString(e->GetOption()).Contains("h")) continue;   // the header row
+            TH1* h = dynamic_cast<TH1*>(e->GetObject());
+            if (!e->GetObject()) { if (e->GetLabel() && *e->GetLabel()) notes.push_back(e->GetLabel()); continue; }
+            if (!h || h == spectrum || std::find(drawnH.begin(), drawnH.end(), h) == drawnH.end()) continue;
+            addCurve(h, e->GetLabel() ? e->GetLabel() : "");
+        }
+    }
+    if (curves.empty())
+        for (TH1* h : drawnH) addCurve(h, h->GetTitle());
+    if (curves.empty()) {
+        c->cd(); DrawATLASLabel(); c->SaveAs(path);
+        return;
+    }
+    for (const std::string& n : notes) header += (header.empty() ? "" : "; ") + n;
+    TH1* first = curves[0].h;
+    TurnOnOpts o;
+    o.xTitle = first->GetXaxis()->GetTitle();
+    if (first->GetYaxis()->GetTitle() && *first->GetYaxis()->GetTitle()) o.yTitle = first->GetYaxis()->GetTitle();
+    o.xMin = first->GetXaxis()->GetBinLowEdge(first->GetXaxis()->GetFirst());
+    o.xMax = std::min(xCap, first->GetXaxis()->GetBinUpEdge(first->GetXaxis()->GetLast()));
+    o.refIndex     = 0;
+    o.refShortName = "first";
+    o.spectrum     = spectrum;
+    o.processLabel = processLabel;
+    o.legendHeader = header;
+    if (curves.size() >= 4) o.legendCols = 2;
+    DrawLRJTurnOn(curves, o, path, xCap);
+}
 
 // Each element is {ntuple root file, jet tagger output file} for the same physics process and input file index.
 void analyze_files(std::vector<std::pair<std::string,std::string>> signalFiles,
@@ -965,6 +1482,23 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     TTree* gFexSRJSimTreeSignal = (TTree*)signalInputFile->Get("gFexSRJSimTree"); if (gFexLRJSimTreeSignal) { gFexSRJSimTreeSignal->SetCacheSize(30*1024*1024); }
     TTree* gFexLeadingSRJSimTreeSignal = (TTree*)signalInputFile->Get("gFexLeadingSRJSimTree"); if (gFexLeadingSRJSimTreeSignal) { gFexLeadingSRJSimTreeSignal->SetCacheSize(30*1024*1024); }
     TTree* gFexSubleadingSRJSimTreeSignal = (TTree*)signalInputFile->Get("gFexSubleadingSRJSimTree"); if (gFexSubleadingSRJSimTreeSignal) { gFexSubleadingSRJSimTreeSignal->SetCacheSize(30*1024*1024); }
+    // AOD g/jFEX jet trees absent (GEP-only ntuples): independent chains over the resim twins
+    if (lrj_aod_fex_from_resim_) {
+        auto aodFromResimSignal = [&](TTree*& aod, const char* aodName, const char* simName) {
+            if (aod) return;
+            aod = signalInputFile->GetIndependent(simName, std::string(aodName) + "<-" + simName);
+            if (aod) { aod->SetCacheSize(30*1024*1024); std::cout << "[GEP-only] signal " << aodName << " <- " << simName << "\n"; }
+        };
+        aodFromResimSignal(gFexSRJTreeSignal, "gFexSRJTree", "gFexSRJSimTree");
+        aodFromResimSignal(gFexLeadingSRJTreeSignal, "gFexLeadingSRJTree", "gFexLeadingSRJSimTree");
+        aodFromResimSignal(gFexSubleadingSRJTreeSignal, "gFexSubleadingSRJTree", "gFexSubleadingSRJSimTree");
+        aodFromResimSignal(gFexLRJTreeSignal, "gFexLRJTree", "gFexLRJSimTree");
+        aodFromResimSignal(gFexLeadingLRJTreeSignal, "gFexLeadingLRJTree", "gFexLeadingLRJSimTree");
+        aodFromResimSignal(gFexSubleadingLRJTreeSignal, "gFexSubleadingLRJTree", "gFexSubleadingLRJSimTree");
+        aodFromResimSignal(jFexSRJTreeSignal, "jFexSRJTree", "jFexSRJSimTree");
+        aodFromResimSignal(jFexLeadingSRJTreeSignal, "jFexLeadingSRJTree", "jFexLeadingSRJSimTree");
+        aodFromResimSignal(jFexSubleadingSRJTreeSignal, "jFexSubleadingSRJTree", "jFexSubleadingSRJSimTree");
+    }
     // EtaSK WTA cone jet trees — signal
     TTree* gepWTAConeCellsTowersEtaSKJetsTreeSignal = (TTree*)signalInputFile->Get(lrjWTAConeCellsTowersTreeName("gepWTAConeCellsTowersEtaSKJetsTree").c_str()); if (gepWTAConeCellsTowersEtaSKJetsTreeSignal) { gepWTAConeCellsTowersEtaSKJetsTreeSignal->SetCacheSize(30*1024*1024); }
     TTree* gepLeadingWTAConeCellsTowersEtaSKJetsTreeSignal = (TTree*)signalInputFile->Get(lrjWTAConeCellsTowersTreeName("gepLeadingWTAConeCellsTowersEtaSKJetsTree").c_str()); if (gepLeadingWTAConeCellsTowersEtaSKJetsTreeSignal) { gepLeadingWTAConeCellsTowersEtaSKJetsTreeSignal->SetCacheSize(30*1024*1024); }
@@ -976,6 +1510,8 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     TTree* emulEventInfoTreeBack = (TTree*)backgroundJetTaggerFile->Get("emulEventInfoTree"); if (emulEventInfoTreeBack) { emulEventInfoTreeBack->SetCacheSize(30*1024*1024); }
     TTree* emulEventInfoTreeSignal = (TTree*)signalJetTaggerFile->Get("emulEventInfoTree"); if (emulEventInfoTreeSignal) { emulEventInfoTreeSignal->SetCacheSize(30*1024*1024); }
     TTree* eventInfoTreeBack = (TTree*)backgroundInputFile->Get("eventInfoTree"); if (eventInfoTreeBack) { eventInfoTreeBack->SetCacheSize(30*1024*1024); }
+    // Background slices normalized to the sum of weights of the events actually read (GEP-only migration)
+    const std::array<double, 10> bkgWeightRescale = backgroundWeightRescaleByJZSlice(eventInfoTreeBack);
     //TTree* caloTopoTowerTreeBack = (TTree*)backgroundInputFile->Get("caloTopoTowerTree"); if (caloTopoTowerTreeBack) { caloTopoTowerTreeBack->SetCacheSize(30*1024*1024); }  // disabled: no longer written by HERNTupler
     //TTree* topo422TreeBack = (TTree*)backgroundInputFile->Get("topo422Tree"); if (topo422TreeBack) { topo422TreeBack->SetCacheSize(30*1024*1024); }  // disabled: no longer written by HERNTupler
     TTree* gepBasicClustersTreeBack = (TTree*)backgroundInputFile->Get("gepBasicClustersTree"); if (gepBasicClustersTreeBack) { gepBasicClustersTreeBack->SetCacheSize(30*1024*1024); }
@@ -1043,6 +1579,23 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     TTree* gFexSRJSimTreeBack = (TTree*)backgroundInputFile->Get("gFexSRJSimTree"); if (gFexSRJSimTreeBack) { gFexSRJSimTreeBack->SetCacheSize(30*1024*1024); }
     TTree* gFexLeadingSRJSimTreeBack = (TTree*)backgroundInputFile->Get("gFexLeadingSRJSimTree"); if (gFexLeadingSRJSimTreeBack) { gFexLeadingSRJSimTreeBack->SetCacheSize(30*1024*1024); }
     TTree* gFexSubleadingSRJSimTreeBack = (TTree*)backgroundInputFile->Get("gFexSubleadingSRJSimTree"); if (gFexSubleadingSRJSimTreeBack) { gFexSubleadingSRJSimTreeBack->SetCacheSize(30*1024*1024); }
+    // AOD g/jFEX jet trees absent (GEP-only ntuples): independent chains over the resim twins
+    if (lrj_aod_fex_from_resim_) {
+        auto aodFromResimBack = [&](TTree*& aod, const char* aodName, const char* simName) {
+            if (aod) return;
+            aod = backgroundInputFile->GetIndependent(simName, std::string(aodName) + "<-" + simName);
+            if (aod) { aod->SetCacheSize(30*1024*1024); std::cout << "[GEP-only] back " << aodName << " <- " << simName << "\n"; }
+        };
+        aodFromResimBack(gFexSRJTreeBack, "gFexSRJTree", "gFexSRJSimTree");
+        aodFromResimBack(gFexLeadingSRJTreeBack, "gFexLeadingSRJTree", "gFexLeadingSRJSimTree");
+        aodFromResimBack(gFexSubleadingSRJTreeBack, "gFexSubleadingSRJTree", "gFexSubleadingSRJSimTree");
+        aodFromResimBack(gFexLRJTreeBack, "gFexLRJTree", "gFexLRJSimTree");
+        aodFromResimBack(gFexLeadingLRJTreeBack, "gFexLeadingLRJTree", "gFexLeadingLRJSimTree");
+        aodFromResimBack(gFexSubleadingLRJTreeBack, "gFexSubleadingLRJTree", "gFexSubleadingLRJSimTree");
+        aodFromResimBack(jFexSRJTreeBack, "jFexSRJTree", "jFexSRJSimTree");
+        aodFromResimBack(jFexLeadingSRJTreeBack, "jFexLeadingSRJTree", "jFexLeadingSRJSimTree");
+        aodFromResimBack(jFexSubleadingSRJTreeBack, "jFexSubleadingSRJTree", "jFexSubleadingSRJSimTree");
+    }
     // EtaSK WTA cone jet trees — background
     TTree* gepWTAConeCellsTowersEtaSKJetsTreeBack = (TTree*)backgroundInputFile->Get(lrjWTAConeCellsTowersTreeName("gepWTAConeCellsTowersEtaSKJetsTree").c_str()); if (gepWTAConeCellsTowersEtaSKJetsTreeBack) { gepWTAConeCellsTowersEtaSKJetsTreeBack->SetCacheSize(30*1024*1024); }
     TTree* gepLeadingWTAConeCellsTowersEtaSKJetsTreeBack = (TTree*)backgroundInputFile->Get(lrjWTAConeCellsTowersTreeName("gepLeadingWTAConeCellsTowersEtaSKJetsTree").c_str()); if (gepLeadingWTAConeCellsTowersEtaSKJetsTreeBack) { gepLeadingWTAConeCellsTowersEtaSKJetsTreeBack->SetCacheSize(30*1024*1024); }
@@ -1876,69 +2429,73 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     gepSubleadingWTAConeBasicClustersSKJetsTreeSignal->SetBranchAddress("Phi", &gepSubleadingWTAConeGEPBasicClustersSKJetsPhiValuesSignal);
     gepSubleadingWTAConeBasicClustersSKJetsTreeSignal->SetBranchAddress("NConstituents", &gepSubleadingWTAConeGEPBasicClustersSKJetsNConstituentsValuesSignal);
 
+    // Stand-ins for AOD g/jFEX vectors whose tree is absent (jFEX LRJ, or any tree without a resim twin)
+    static std::vector<double> lrjAodFexEmptyD;
+    static std::vector<unsigned int> lrjAodFexEmptyU;
+
     // === gFexSRJTreeSignal ===
-    gFexSRJTreeSignal->SetBranchAddress("EtIndex", &gFexSRJEtIndexValuesSignal);
-    gFexSRJTreeSignal->SetBranchAddress("Et", &gFexSRJEtValuesSignal);
-    gFexSRJTreeSignal->SetBranchAddress("Eta", &gFexSRJEtaValuesSignal);
-    gFexSRJTreeSignal->SetBranchAddress("Phi", &gFexSRJPhiValuesSignal);
+    if (gFexSRJTreeSignal) gFexSRJTreeSignal->SetBranchAddress("EtIndex", &gFexSRJEtIndexValuesSignal); else gFexSRJEtIndexValuesSignal = &lrjAodFexEmptyU;
+    if (gFexSRJTreeSignal) gFexSRJTreeSignal->SetBranchAddress("Et", &gFexSRJEtValuesSignal); else gFexSRJEtValuesSignal = &lrjAodFexEmptyD;
+    if (gFexSRJTreeSignal) gFexSRJTreeSignal->SetBranchAddress("Eta", &gFexSRJEtaValuesSignal); else gFexSRJEtaValuesSignal = &lrjAodFexEmptyD;
+    if (gFexSRJTreeSignal) gFexSRJTreeSignal->SetBranchAddress("Phi", &gFexSRJPhiValuesSignal); else gFexSRJPhiValuesSignal = &lrjAodFexEmptyD;
 
     // === gFexLeadingSRJTreeSignal ===
-    gFexLeadingSRJTreeSignal->SetBranchAddress("Et", &gFexSRJLeadingEtValuesSignal);
-    gFexLeadingSRJTreeSignal->SetBranchAddress("Eta", &gFexSRJLeadingEtaValuesSignal);
-    gFexLeadingSRJTreeSignal->SetBranchAddress("Phi", &gFexSRJLeadingPhiValuesSignal);
+    if (gFexLeadingSRJTreeSignal) gFexLeadingSRJTreeSignal->SetBranchAddress("Et", &gFexSRJLeadingEtValuesSignal); else gFexSRJLeadingEtValuesSignal = &lrjAodFexEmptyD;
+    if (gFexLeadingSRJTreeSignal) gFexLeadingSRJTreeSignal->SetBranchAddress("Eta", &gFexSRJLeadingEtaValuesSignal); else gFexSRJLeadingEtaValuesSignal = &lrjAodFexEmptyD;
+    if (gFexLeadingSRJTreeSignal) gFexLeadingSRJTreeSignal->SetBranchAddress("Phi", &gFexSRJLeadingPhiValuesSignal); else gFexSRJLeadingPhiValuesSignal = &lrjAodFexEmptyD;
 
     // === gFexSubleadingSRJTreeSignal ===
-    gFexSubleadingSRJTreeSignal->SetBranchAddress("Et", &gFexSRJSubleadingEtValuesSignal);
-    gFexSubleadingSRJTreeSignal->SetBranchAddress("Eta", &gFexSRJSubleadingEtaValuesSignal);
-    gFexSubleadingSRJTreeSignal->SetBranchAddress("Phi", &gFexSRJSubleadingPhiValuesSignal);
+    if (gFexSubleadingSRJTreeSignal) gFexSubleadingSRJTreeSignal->SetBranchAddress("Et", &gFexSRJSubleadingEtValuesSignal); else gFexSRJSubleadingEtValuesSignal = &lrjAodFexEmptyD;
+    if (gFexSubleadingSRJTreeSignal) gFexSubleadingSRJTreeSignal->SetBranchAddress("Eta", &gFexSRJSubleadingEtaValuesSignal); else gFexSRJSubleadingEtaValuesSignal = &lrjAodFexEmptyD;
+    if (gFexSubleadingSRJTreeSignal) gFexSubleadingSRJTreeSignal->SetBranchAddress("Phi", &gFexSRJSubleadingPhiValuesSignal); else gFexSRJSubleadingPhiValuesSignal = &lrjAodFexEmptyD;
 
     // === gFexLRJTreeSignal ===
-    gFexLRJTreeSignal->SetBranchAddress("EtIndex", &gFexLRJEtIndexValuesSignal);
-    gFexLRJTreeSignal->SetBranchAddress("Et", &gFexLRJEtValuesSignal);
-    gFexLRJTreeSignal->SetBranchAddress("Eta", &gFexLRJEtaValuesSignal);
-    gFexLRJTreeSignal->SetBranchAddress("Phi", &gFexLRJPhiValuesSignal);
+    if (gFexLRJTreeSignal) gFexLRJTreeSignal->SetBranchAddress("EtIndex", &gFexLRJEtIndexValuesSignal); else gFexLRJEtIndexValuesSignal = &lrjAodFexEmptyU;
+    if (gFexLRJTreeSignal) gFexLRJTreeSignal->SetBranchAddress("Et", &gFexLRJEtValuesSignal); else gFexLRJEtValuesSignal = &lrjAodFexEmptyD;
+    if (gFexLRJTreeSignal) gFexLRJTreeSignal->SetBranchAddress("Eta", &gFexLRJEtaValuesSignal); else gFexLRJEtaValuesSignal = &lrjAodFexEmptyD;
+    if (gFexLRJTreeSignal) gFexLRJTreeSignal->SetBranchAddress("Phi", &gFexLRJPhiValuesSignal); else gFexLRJPhiValuesSignal = &lrjAodFexEmptyD;
 
     // === gFexLeadingLRJTreeSignal ===
-    gFexLeadingLRJTreeSignal->SetBranchAddress("Et", &gFexLRJLeadingEtValuesSignal);
-    gFexLeadingLRJTreeSignal->SetBranchAddress("Eta", &gFexLRJLeadingEtaValuesSignal);
-    gFexLeadingLRJTreeSignal->SetBranchAddress("Phi", &gFexLRJLeadingPhiValuesSignal);
+    if (gFexLeadingLRJTreeSignal) gFexLeadingLRJTreeSignal->SetBranchAddress("Et", &gFexLRJLeadingEtValuesSignal); else gFexLRJLeadingEtValuesSignal = &lrjAodFexEmptyD;
+    if (gFexLeadingLRJTreeSignal) gFexLeadingLRJTreeSignal->SetBranchAddress("Eta", &gFexLRJLeadingEtaValuesSignal); else gFexLRJLeadingEtaValuesSignal = &lrjAodFexEmptyD;
+    if (gFexLeadingLRJTreeSignal) gFexLeadingLRJTreeSignal->SetBranchAddress("Phi", &gFexLRJLeadingPhiValuesSignal); else gFexLRJLeadingPhiValuesSignal = &lrjAodFexEmptyD;
 
     // === gFexSubleadingLRJTreeSignal ===
-    gFexSubleadingLRJTreeSignal->SetBranchAddress("Et", &gFexLRJSubleadingEtValuesSignal);
-    gFexSubleadingLRJTreeSignal->SetBranchAddress("Eta", &gFexLRJSubleadingEtaValuesSignal);
-    gFexSubleadingLRJTreeSignal->SetBranchAddress("Phi", &gFexLRJSubleadingPhiValuesSignal);
+    if (gFexSubleadingLRJTreeSignal) gFexSubleadingLRJTreeSignal->SetBranchAddress("Et", &gFexLRJSubleadingEtValuesSignal); else gFexLRJSubleadingEtValuesSignal = &lrjAodFexEmptyD;
+    if (gFexSubleadingLRJTreeSignal) gFexSubleadingLRJTreeSignal->SetBranchAddress("Eta", &gFexLRJSubleadingEtaValuesSignal); else gFexLRJSubleadingEtaValuesSignal = &lrjAodFexEmptyD;
+    if (gFexSubleadingLRJTreeSignal) gFexSubleadingLRJTreeSignal->SetBranchAddress("Phi", &gFexLRJSubleadingPhiValuesSignal); else gFexLRJSubleadingPhiValuesSignal = &lrjAodFexEmptyD;
 
     // === jFexSRJTreeSignal ===
-    jFexSRJTreeSignal->SetBranchAddress("EtIndex", &jFexSRJEtIndexValuesSignal);
-    jFexSRJTreeSignal->SetBranchAddress("Et", &jFexSRJEtValuesSignal);
-    jFexSRJTreeSignal->SetBranchAddress("Eta", &jFexSRJEtaValuesSignal);
-    jFexSRJTreeSignal->SetBranchAddress("Phi", &jFexSRJPhiValuesSignal);
+    if (jFexSRJTreeSignal) jFexSRJTreeSignal->SetBranchAddress("EtIndex", &jFexSRJEtIndexValuesSignal); else jFexSRJEtIndexValuesSignal = &lrjAodFexEmptyU;
+    if (jFexSRJTreeSignal) jFexSRJTreeSignal->SetBranchAddress("Et", &jFexSRJEtValuesSignal); else jFexSRJEtValuesSignal = &lrjAodFexEmptyD;
+    if (jFexSRJTreeSignal) jFexSRJTreeSignal->SetBranchAddress("Eta", &jFexSRJEtaValuesSignal); else jFexSRJEtaValuesSignal = &lrjAodFexEmptyD;
+    if (jFexSRJTreeSignal) jFexSRJTreeSignal->SetBranchAddress("Phi", &jFexSRJPhiValuesSignal); else jFexSRJPhiValuesSignal = &lrjAodFexEmptyD;
 
     // === jFexLeadingSRJTreeSignal ===
-    jFexLeadingSRJTreeSignal->SetBranchAddress("Et", &jFexSRJLeadingEtValuesSignal);
-    jFexLeadingSRJTreeSignal->SetBranchAddress("Eta", &jFexSRJLeadingEtaValuesSignal);
-    jFexLeadingSRJTreeSignal->SetBranchAddress("Phi", &jFexSRJLeadingPhiValuesSignal);
+    if (jFexLeadingSRJTreeSignal) jFexLeadingSRJTreeSignal->SetBranchAddress("Et", &jFexSRJLeadingEtValuesSignal); else jFexSRJLeadingEtValuesSignal = &lrjAodFexEmptyD;
+    if (jFexLeadingSRJTreeSignal) jFexLeadingSRJTreeSignal->SetBranchAddress("Eta", &jFexSRJLeadingEtaValuesSignal); else jFexSRJLeadingEtaValuesSignal = &lrjAodFexEmptyD;
+    if (jFexLeadingSRJTreeSignal) jFexLeadingSRJTreeSignal->SetBranchAddress("Phi", &jFexSRJLeadingPhiValuesSignal); else jFexSRJLeadingPhiValuesSignal = &lrjAodFexEmptyD;
 
     // === jFexSubleadingSRJTreeSignal ===
-    jFexSubleadingSRJTreeSignal->SetBranchAddress("Et", &jFexSRJSubleadingEtValuesSignal);
-    jFexSubleadingSRJTreeSignal->SetBranchAddress("Eta", &jFexSRJSubleadingEtaValuesSignal);
-    jFexSubleadingSRJTreeSignal->SetBranchAddress("Phi", &jFexSRJSubleadingPhiValuesSignal);
+    if (jFexSubleadingSRJTreeSignal) jFexSubleadingSRJTreeSignal->SetBranchAddress("Et", &jFexSRJSubleadingEtValuesSignal); else jFexSRJSubleadingEtValuesSignal = &lrjAodFexEmptyD;
+    if (jFexSubleadingSRJTreeSignal) jFexSubleadingSRJTreeSignal->SetBranchAddress("Eta", &jFexSRJSubleadingEtaValuesSignal); else jFexSRJSubleadingEtaValuesSignal = &lrjAodFexEmptyD;
+    if (jFexSubleadingSRJTreeSignal) jFexSubleadingSRJTreeSignal->SetBranchAddress("Phi", &jFexSRJSubleadingPhiValuesSignal); else jFexSRJSubleadingPhiValuesSignal = &lrjAodFexEmptyD;
 
     // === jFexLRJTreeSignal ===
-    jFexLRJTreeSignal->SetBranchAddress("EtIndex", &jFexLRJEtIndexValuesSignal);
-    jFexLRJTreeSignal->SetBranchAddress("Et", &jFexLRJEtValuesSignal);
-    jFexLRJTreeSignal->SetBranchAddress("Eta", &jFexLRJEtaValuesSignal);
-    jFexLRJTreeSignal->SetBranchAddress("Phi", &jFexLRJPhiValuesSignal);
+    if (jFexLRJTreeSignal) jFexLRJTreeSignal->SetBranchAddress("EtIndex", &jFexLRJEtIndexValuesSignal); else jFexLRJEtIndexValuesSignal = &lrjAodFexEmptyU;
+    if (jFexLRJTreeSignal) jFexLRJTreeSignal->SetBranchAddress("Et", &jFexLRJEtValuesSignal); else jFexLRJEtValuesSignal = &lrjAodFexEmptyD;
+    if (jFexLRJTreeSignal) jFexLRJTreeSignal->SetBranchAddress("Eta", &jFexLRJEtaValuesSignal); else jFexLRJEtaValuesSignal = &lrjAodFexEmptyD;
+    if (jFexLRJTreeSignal) jFexLRJTreeSignal->SetBranchAddress("Phi", &jFexLRJPhiValuesSignal); else jFexLRJPhiValuesSignal = &lrjAodFexEmptyD;
 
     // === jFexLeadingLRJTreeSignal ===
-    jFexLeadingLRJTreeSignal->SetBranchAddress("Et", &jFexLRJLeadingEtValuesSignal);
-    jFexLeadingLRJTreeSignal->SetBranchAddress("Eta", &jFexLRJLeadingEtaValuesSignal);
-    jFexLeadingLRJTreeSignal->SetBranchAddress("Phi", &jFexLRJLeadingPhiValuesSignal);
+    if (jFexLeadingLRJTreeSignal) jFexLeadingLRJTreeSignal->SetBranchAddress("Et", &jFexLRJLeadingEtValuesSignal); else jFexLRJLeadingEtValuesSignal = &lrjAodFexEmptyD;
+    if (jFexLeadingLRJTreeSignal) jFexLeadingLRJTreeSignal->SetBranchAddress("Eta", &jFexLRJLeadingEtaValuesSignal); else jFexLRJLeadingEtaValuesSignal = &lrjAodFexEmptyD;
+    if (jFexLeadingLRJTreeSignal) jFexLeadingLRJTreeSignal->SetBranchAddress("Phi", &jFexLRJLeadingPhiValuesSignal); else jFexLRJLeadingPhiValuesSignal = &lrjAodFexEmptyD;
 
     // === jFexSubleadingLRJTreeSignal ===
-    jFexSubleadingLRJTreeSignal->SetBranchAddress("Et", &jFexLRJSubleadingEtValuesSignal);
-    jFexSubleadingLRJTreeSignal->SetBranchAddress("Eta", &jFexLRJSubleadingEtaValuesSignal);
-    jFexSubleadingLRJTreeSignal->SetBranchAddress("Phi", &jFexLRJSubleadingPhiValuesSignal);
+    if (jFexSubleadingLRJTreeSignal) jFexSubleadingLRJTreeSignal->SetBranchAddress("Et", &jFexLRJSubleadingEtValuesSignal); else jFexLRJSubleadingEtValuesSignal = &lrjAodFexEmptyD;
+    if (jFexSubleadingLRJTreeSignal) jFexSubleadingLRJTreeSignal->SetBranchAddress("Eta", &jFexLRJSubleadingEtaValuesSignal); else jFexLRJSubleadingEtaValuesSignal = &lrjAodFexEmptyD;
+    if (jFexSubleadingLRJTreeSignal) jFexSubleadingLRJTreeSignal->SetBranchAddress("Phi", &jFexLRJSubleadingPhiValuesSignal); else jFexLRJSubleadingPhiValuesSignal = &lrjAodFexEmptyD;
 
     // === jFexSRJSimTreeSignal ===
     jFexSRJSimTreeSignal->SetBranchAddress("EtIndex", &jFexSRJSimEtIndexValuesSignal);
@@ -2322,68 +2879,68 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     gepSubleadingWTAConeBasicClustersSKJetsTreeBack->SetBranchAddress("NConstituents", &gepSubleadingWTAConeGEPBasicClustersSKJetsNConstituentsValuesBack);
 
     // === gFexSRJTreeBack ===
-    gFexSRJTreeBack->SetBranchAddress("EtIndex", &gFexSRJEtIndexValuesBack);
-    gFexSRJTreeBack->SetBranchAddress("Et", &gFexSRJEtValuesBack);
-    gFexSRJTreeBack->SetBranchAddress("Eta", &gFexSRJEtaValuesBack);
-    gFexSRJTreeBack->SetBranchAddress("Phi", &gFexSRJPhiValuesBack);
+    if (gFexSRJTreeBack) gFexSRJTreeBack->SetBranchAddress("EtIndex", &gFexSRJEtIndexValuesBack); else gFexSRJEtIndexValuesBack = &lrjAodFexEmptyU;
+    if (gFexSRJTreeBack) gFexSRJTreeBack->SetBranchAddress("Et", &gFexSRJEtValuesBack); else gFexSRJEtValuesBack = &lrjAodFexEmptyD;
+    if (gFexSRJTreeBack) gFexSRJTreeBack->SetBranchAddress("Eta", &gFexSRJEtaValuesBack); else gFexSRJEtaValuesBack = &lrjAodFexEmptyD;
+    if (gFexSRJTreeBack) gFexSRJTreeBack->SetBranchAddress("Phi", &gFexSRJPhiValuesBack); else gFexSRJPhiValuesBack = &lrjAodFexEmptyD;
 
     // === gFexLeadingSRJTreeBack ===
-    gFexLeadingSRJTreeBack->SetBranchAddress("Et", &gFexSRJLeadingEtValuesBack);
-    gFexLeadingSRJTreeBack->SetBranchAddress("Eta", &gFexSRJLeadingEtaValuesBack);
-    gFexLeadingSRJTreeBack->SetBranchAddress("Phi", &gFexSRJLeadingPhiValuesBack);
+    if (gFexLeadingSRJTreeBack) gFexLeadingSRJTreeBack->SetBranchAddress("Et", &gFexSRJLeadingEtValuesBack); else gFexSRJLeadingEtValuesBack = &lrjAodFexEmptyD;
+    if (gFexLeadingSRJTreeBack) gFexLeadingSRJTreeBack->SetBranchAddress("Eta", &gFexSRJLeadingEtaValuesBack); else gFexSRJLeadingEtaValuesBack = &lrjAodFexEmptyD;
+    if (gFexLeadingSRJTreeBack) gFexLeadingSRJTreeBack->SetBranchAddress("Phi", &gFexSRJLeadingPhiValuesBack); else gFexSRJLeadingPhiValuesBack = &lrjAodFexEmptyD;
 
     // === gFexSubleadingSRJTreeBack ===
-    gFexSubleadingSRJTreeBack->SetBranchAddress("Et", &gFexSRJSubleadingEtValuesBack);
-    gFexSubleadingSRJTreeBack->SetBranchAddress("Eta", &gFexSRJSubleadingEtaValuesBack);
-    gFexSubleadingSRJTreeBack->SetBranchAddress("Phi", &gFexSRJSubleadingPhiValuesBack);
+    if (gFexSubleadingSRJTreeBack) gFexSubleadingSRJTreeBack->SetBranchAddress("Et", &gFexSRJSubleadingEtValuesBack); else gFexSRJSubleadingEtValuesBack = &lrjAodFexEmptyD;
+    if (gFexSubleadingSRJTreeBack) gFexSubleadingSRJTreeBack->SetBranchAddress("Eta", &gFexSRJSubleadingEtaValuesBack); else gFexSRJSubleadingEtaValuesBack = &lrjAodFexEmptyD;
+    if (gFexSubleadingSRJTreeBack) gFexSubleadingSRJTreeBack->SetBranchAddress("Phi", &gFexSRJSubleadingPhiValuesBack); else gFexSRJSubleadingPhiValuesBack = &lrjAodFexEmptyD;
 
     // === gFexLRJTreeBack ===
-    gFexLRJTreeBack->SetBranchAddress("EtIndex", &gFexLRJEtIndexValuesBack);
-    gFexLRJTreeBack->SetBranchAddress("Et", &gFexLRJEtValuesBack);
-    gFexLRJTreeBack->SetBranchAddress("Eta", &gFexLRJEtaValuesBack);
-    gFexLRJTreeBack->SetBranchAddress("Phi", &gFexLRJPhiValuesBack);
+    if (gFexLRJTreeBack) gFexLRJTreeBack->SetBranchAddress("EtIndex", &gFexLRJEtIndexValuesBack); else gFexLRJEtIndexValuesBack = &lrjAodFexEmptyU;
+    if (gFexLRJTreeBack) gFexLRJTreeBack->SetBranchAddress("Et", &gFexLRJEtValuesBack); else gFexLRJEtValuesBack = &lrjAodFexEmptyD;
+    if (gFexLRJTreeBack) gFexLRJTreeBack->SetBranchAddress("Eta", &gFexLRJEtaValuesBack); else gFexLRJEtaValuesBack = &lrjAodFexEmptyD;
+    if (gFexLRJTreeBack) gFexLRJTreeBack->SetBranchAddress("Phi", &gFexLRJPhiValuesBack); else gFexLRJPhiValuesBack = &lrjAodFexEmptyD;
 
     // === gFexLeadingLRJTreeBack ===
-    gFexLeadingLRJTreeBack->SetBranchAddress("Et", &gFexLRJLeadingEtValuesBack);
-    gFexLeadingLRJTreeBack->SetBranchAddress("Eta", &gFexLRJLeadingEtaValuesBack);
-    gFexLeadingLRJTreeBack->SetBranchAddress("Phi", &gFexLRJLeadingPhiValuesBack);
+    if (gFexLeadingLRJTreeBack) gFexLeadingLRJTreeBack->SetBranchAddress("Et", &gFexLRJLeadingEtValuesBack); else gFexLRJLeadingEtValuesBack = &lrjAodFexEmptyD;
+    if (gFexLeadingLRJTreeBack) gFexLeadingLRJTreeBack->SetBranchAddress("Eta", &gFexLRJLeadingEtaValuesBack); else gFexLRJLeadingEtaValuesBack = &lrjAodFexEmptyD;
+    if (gFexLeadingLRJTreeBack) gFexLeadingLRJTreeBack->SetBranchAddress("Phi", &gFexLRJLeadingPhiValuesBack); else gFexLRJLeadingPhiValuesBack = &lrjAodFexEmptyD;
 
     // === gFexSubleadingLRJTreeBack ===
-    gFexSubleadingLRJTreeBack->SetBranchAddress("Et", &gFexLRJSubleadingEtValuesBack);
-    gFexSubleadingLRJTreeBack->SetBranchAddress("Eta", &gFexLRJSubleadingEtaValuesBack);
-    gFexSubleadingLRJTreeBack->SetBranchAddress("Phi", &gFexLRJSubleadingPhiValuesBack);
+    if (gFexSubleadingLRJTreeBack) gFexSubleadingLRJTreeBack->SetBranchAddress("Et", &gFexLRJSubleadingEtValuesBack); else gFexLRJSubleadingEtValuesBack = &lrjAodFexEmptyD;
+    if (gFexSubleadingLRJTreeBack) gFexSubleadingLRJTreeBack->SetBranchAddress("Eta", &gFexLRJSubleadingEtaValuesBack); else gFexLRJSubleadingEtaValuesBack = &lrjAodFexEmptyD;
+    if (gFexSubleadingLRJTreeBack) gFexSubleadingLRJTreeBack->SetBranchAddress("Phi", &gFexLRJSubleadingPhiValuesBack); else gFexLRJSubleadingPhiValuesBack = &lrjAodFexEmptyD;
 
     // === jFexSRJTreeBack ===
-    jFexSRJTreeBack->SetBranchAddress("EtIndex", &jFexSRJEtIndexValuesBack);
-    jFexSRJTreeBack->SetBranchAddress("Et", &jFexSRJEtValuesBack);
-    jFexSRJTreeBack->SetBranchAddress("Eta", &jFexSRJEtaValuesBack);
-    jFexSRJTreeBack->SetBranchAddress("Phi", &jFexSRJPhiValuesBack);
+    if (jFexSRJTreeBack) jFexSRJTreeBack->SetBranchAddress("EtIndex", &jFexSRJEtIndexValuesBack); else jFexSRJEtIndexValuesBack = &lrjAodFexEmptyU;
+    if (jFexSRJTreeBack) jFexSRJTreeBack->SetBranchAddress("Et", &jFexSRJEtValuesBack); else jFexSRJEtValuesBack = &lrjAodFexEmptyD;
+    if (jFexSRJTreeBack) jFexSRJTreeBack->SetBranchAddress("Eta", &jFexSRJEtaValuesBack); else jFexSRJEtaValuesBack = &lrjAodFexEmptyD;
+    if (jFexSRJTreeBack) jFexSRJTreeBack->SetBranchAddress("Phi", &jFexSRJPhiValuesBack); else jFexSRJPhiValuesBack = &lrjAodFexEmptyD;
 
     // === jFexLeadingSRJTreeBack ===
-    jFexLeadingSRJTreeBack->SetBranchAddress("Et", &jFexSRJLeadingEtValuesBack);
-    jFexLeadingSRJTreeBack->SetBranchAddress("Eta", &jFexSRJLeadingEtaValuesBack);
-    jFexLeadingSRJTreeBack->SetBranchAddress("Phi", &jFexSRJLeadingPhiValuesBack);
+    if (jFexLeadingSRJTreeBack) jFexLeadingSRJTreeBack->SetBranchAddress("Et", &jFexSRJLeadingEtValuesBack); else jFexSRJLeadingEtValuesBack = &lrjAodFexEmptyD;
+    if (jFexLeadingSRJTreeBack) jFexLeadingSRJTreeBack->SetBranchAddress("Eta", &jFexSRJLeadingEtaValuesBack); else jFexSRJLeadingEtaValuesBack = &lrjAodFexEmptyD;
+    if (jFexLeadingSRJTreeBack) jFexLeadingSRJTreeBack->SetBranchAddress("Phi", &jFexSRJLeadingPhiValuesBack); else jFexSRJLeadingPhiValuesBack = &lrjAodFexEmptyD;
 
     // === jFexSubleadingSRJTreeBack ===
-    jFexSubleadingSRJTreeBack->SetBranchAddress("Et", &jFexSRJSubleadingEtValuesBack);
-    jFexSubleadingSRJTreeBack->SetBranchAddress("Eta", &jFexSRJSubleadingEtaValuesBack);
-    jFexSubleadingSRJTreeBack->SetBranchAddress("Phi", &jFexSRJSubleadingPhiValuesBack);
+    if (jFexSubleadingSRJTreeBack) jFexSubleadingSRJTreeBack->SetBranchAddress("Et", &jFexSRJSubleadingEtValuesBack); else jFexSRJSubleadingEtValuesBack = &lrjAodFexEmptyD;
+    if (jFexSubleadingSRJTreeBack) jFexSubleadingSRJTreeBack->SetBranchAddress("Eta", &jFexSRJSubleadingEtaValuesBack); else jFexSRJSubleadingEtaValuesBack = &lrjAodFexEmptyD;
+    if (jFexSubleadingSRJTreeBack) jFexSubleadingSRJTreeBack->SetBranchAddress("Phi", &jFexSRJSubleadingPhiValuesBack); else jFexSRJSubleadingPhiValuesBack = &lrjAodFexEmptyD;
 
     // === jFexLRJTreeBack ===
-    jFexLRJTreeBack->SetBranchAddress("EtIndex", &jFexLRJEtIndexValuesBack);
-    jFexLRJTreeBack->SetBranchAddress("Et", &jFexLRJEtValuesBack);
-    jFexLRJTreeBack->SetBranchAddress("Eta", &jFexLRJEtaValuesBack);
-    jFexLRJTreeBack->SetBranchAddress("Phi", &jFexLRJPhiValuesBack);
+    if (jFexLRJTreeBack) jFexLRJTreeBack->SetBranchAddress("EtIndex", &jFexLRJEtIndexValuesBack); else jFexLRJEtIndexValuesBack = &lrjAodFexEmptyU;
+    if (jFexLRJTreeBack) jFexLRJTreeBack->SetBranchAddress("Et", &jFexLRJEtValuesBack); else jFexLRJEtValuesBack = &lrjAodFexEmptyD;
+    if (jFexLRJTreeBack) jFexLRJTreeBack->SetBranchAddress("Eta", &jFexLRJEtaValuesBack); else jFexLRJEtaValuesBack = &lrjAodFexEmptyD;
+    if (jFexLRJTreeBack) jFexLRJTreeBack->SetBranchAddress("Phi", &jFexLRJPhiValuesBack); else jFexLRJPhiValuesBack = &lrjAodFexEmptyD;
 
     // === jFexLeadingLRJTreeBack ===
-    jFexLeadingLRJTreeBack->SetBranchAddress("Et", &jFexLRJLeadingEtValuesBack);
-    jFexLeadingLRJTreeBack->SetBranchAddress("Eta", &jFexLRJLeadingEtaValuesBack);
-    jFexLeadingLRJTreeBack->SetBranchAddress("Phi", &jFexLRJLeadingPhiValuesBack);
+    if (jFexLeadingLRJTreeBack) jFexLeadingLRJTreeBack->SetBranchAddress("Et", &jFexLRJLeadingEtValuesBack); else jFexLRJLeadingEtValuesBack = &lrjAodFexEmptyD;
+    if (jFexLeadingLRJTreeBack) jFexLeadingLRJTreeBack->SetBranchAddress("Eta", &jFexLRJLeadingEtaValuesBack); else jFexLRJLeadingEtaValuesBack = &lrjAodFexEmptyD;
+    if (jFexLeadingLRJTreeBack) jFexLeadingLRJTreeBack->SetBranchAddress("Phi", &jFexLRJLeadingPhiValuesBack); else jFexLRJLeadingPhiValuesBack = &lrjAodFexEmptyD;
 
     // === jFexSubleadingLRJTreeBack ===
-    jFexSubleadingLRJTreeBack->SetBranchAddress("Et", &jFexLRJSubleadingEtValuesBack);
-    jFexSubleadingLRJTreeBack->SetBranchAddress("Eta", &jFexLRJSubleadingEtaValuesBack);
-    jFexSubleadingLRJTreeBack->SetBranchAddress("Phi", &jFexLRJSubleadingPhiValuesBack);
+    if (jFexSubleadingLRJTreeBack) jFexSubleadingLRJTreeBack->SetBranchAddress("Et", &jFexLRJSubleadingEtValuesBack); else jFexLRJSubleadingEtValuesBack = &lrjAodFexEmptyD;
+    if (jFexSubleadingLRJTreeBack) jFexSubleadingLRJTreeBack->SetBranchAddress("Eta", &jFexLRJSubleadingEtaValuesBack); else jFexLRJSubleadingEtaValuesBack = &lrjAodFexEmptyD;
+    if (jFexSubleadingLRJTreeBack) jFexSubleadingLRJTreeBack->SetBranchAddress("Phi", &jFexLRJSubleadingPhiValuesBack); else jFexLRJSubleadingPhiValuesBack = &lrjAodFexEmptyD;
 
     // === jFexSRJSimTreeBack ===
     jFexSRJSimTreeBack->SetBranchAddress("EtIndex", &jFexSRJSimEtIndexValuesBack);
@@ -2622,6 +3179,69 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     subleadingOutOfTimeAntiKt4TruthJetsTreeBack->SetBranchAddress("Et", &outOfTimeAntiKt4TruthSRJSubleadingEtValuesBack);
     subleadingOutOfTimeAntiKt4TruthJetsTreeBack->SetBranchAddress("Eta", &outOfTimeAntiKt4TruthSRJSubleadingEtaValuesBack);
     subleadingOutOfTimeAntiKt4TruthJetsTreeBack->SetBranchAddress("Phi", &outOfTimeAntiKt4TruthSRJSubleadingPhiValuesBack);
+
+    // Uncalibrated WTA cone jets for the fixed-rate selections, index = fixed_rate_cone_variant_names_.
+    // Uncalibrated pairs already read these trees above, and ChainSource::Get hands back that same chain,
+    // so they reuse its "Et" pointers; re-binding the branch would starve the existing readers.
+    TTree* fixedRateConeTreeSignal[n_fixed_rate_cone_variants_] = { gepWTAConeCellsTowersJetsTreeSignal, gepWTAConeCellsTowersEtaSKJetsTreeSignal };
+    TTree* fixedRateConeTreeBack[n_fixed_rate_cone_variants_]   = { gepWTAConeCellsTowersJetsTreeBack,   gepWTAConeCellsTowersEtaSKJetsTreeBack };
+    std::vector<double>** fixedRateConeEtSignal[n_fixed_rate_cone_variants_] = { &gepWTAConeCellsTowersJetspTValuesSignal, &gepWTAConeCellsTowersEtaSKJetspTValuesSignal };
+    std::vector<double>** fixedRateConeEtBack[n_fixed_rate_cone_variants_]   = { &gepWTAConeCellsTowersJetspTValuesBack,   &gepWTAConeCellsTowersEtaSKJetspTValuesBack };
+    std::vector<double>* fixedRateConeEtOwnSignal[n_fixed_rate_cone_variants_] = { nullptr, nullptr };
+    std::vector<double>* fixedRateConeEtOwnBack[n_fixed_rate_cone_variants_]   = { nullptr, nullptr };
+    if (lrj_pair_calibrated_) {
+        const char* uncalibTreeNames[n_fixed_rate_cone_variants_] = { "gepWTAConeCellsTowersJetsTree", "gepWTAConeCellsTowersEtaSKJetsTree" };
+        for (int v = 0; v < n_fixed_rate_cone_variants_; ++v) {
+            fixedRateConeTreeSignal[v] = (TTree*)signalInputFile->Get(uncalibTreeNames[v]);
+            fixedRateConeTreeBack[v]   = (TTree*)backgroundInputFile->Get(uncalibTreeNames[v]);
+            if (fixedRateConeTreeSignal[v]) {
+                fixedRateConeTreeSignal[v]->SetCacheSize(30*1024*1024);
+                fixedRateConeTreeSignal[v]->SetBranchAddress("Et", &fixedRateConeEtOwnSignal[v]);
+            }
+            if (fixedRateConeTreeBack[v]) {
+                fixedRateConeTreeBack[v]->SetCacheSize(30*1024*1024);
+                fixedRateConeTreeBack[v]->SetBranchAddress("Et", &fixedRateConeEtOwnBack[v]);
+            }
+            fixedRateConeEtSignal[v] = &fixedRateConeEtOwnSignal[v];
+            fixedRateConeEtBack[v]   = &fixedRateConeEtOwnBack[v];
+        }
+    }
+    bool fixedRateConeAvailable[n_fixed_rate_cone_variants_];
+    for (int v = 0; v < n_fixed_rate_cone_variants_; ++v) {
+        fixedRateConeAvailable[v] = fixedRateConeTreeSignal[v] && fixedRateConeTreeBack[v];
+        if (!fixedRateConeAvailable[v])
+            std::cerr << "[fixedRate] uncalibrated " << fixed_rate_cone_variant_names_[v]
+                      << " WTA cone jet tree missing; skipping its fixed-rate selections\n";
+    }
+    // HLT LRJ study: all HLT LRJs, E_T-sorted (absent from pre-HLT ntuples), and the offline SoftDrop trees for the
+    // background cache (pointers as offlineSD*Back)
+    TTree* hltLRJTreeSignal = (TTree*)signalInputFile->Get("hltAntiKt10EMPFlowCSSKSoftDropJetsTree");
+    TTree* hltLRJTreeBack   = (TTree*)backgroundInputFile->Get("hltAntiKt10EMPFlowCSSKSoftDropJetsTree");
+    std::vector<double>* hltLRJEtValuesSignal   = nullptr;
+    std::vector<double>* hltLRJEtaValuesSignal  = nullptr;
+    std::vector<double>* hltLRJPhiValuesSignal  = nullptr;
+    std::vector<double>* hltLRJMassValuesSignal = nullptr;
+    std::vector<double>* hltLRJEtValuesBack     = nullptr;
+    std::vector<double>* hltLRJEtaValuesBack    = nullptr;
+    std::vector<double>* hltLRJMassValuesBack   = nullptr;
+    if (hltLRJTreeSignal) {
+        hltLRJTreeSignal->SetCacheSize(30*1024*1024);
+        hltLRJTreeSignal->SetBranchAddress("Et", &hltLRJEtValuesSignal);
+        hltLRJTreeSignal->SetBranchAddress("Eta", &hltLRJEtaValuesSignal);
+        hltLRJTreeSignal->SetBranchAddress("Phi", &hltLRJPhiValuesSignal);
+        hltLRJTreeSignal->SetBranchAddress("Mass", &hltLRJMassValuesSignal);
+    }
+    if (hltLRJTreeBack) {
+        hltLRJTreeBack->SetCacheSize(30*1024*1024);
+        hltLRJTreeBack->SetBranchAddress("Et", &hltLRJEtValuesBack);
+        hltLRJTreeBack->SetBranchAddress("Eta", &hltLRJEtaValuesBack);
+        hltLRJTreeBack->SetBranchAddress("Mass", &hltLRJMassValuesBack);
+    }
+    if (!hltLRJTreeSignal || !hltLRJTreeBack)
+        std::cerr << "[hltLRJ] no hltAntiKt10EMPFlowCSSKSoftDropJetsTree in the " << (hltLRJTreeSignal ? "background" : "signal")
+                  << " ntuples; the HLT LRJ study is skipped\n";
+    TTree* hltOffSDLeadTreeBack = useSoftDropOfflineLRJ ? leadingRecoAntiKt10UFOCSSKJetsBack    : leadingRecoAntiKt10UFOCSSKSoftDropJetsBack;
+    TTree* hltOffSDSublTreeBack = useSoftDropOfflineLRJ ? subleadingRecoAntiKt10UFOCSSKJetsBack : subleadingRecoAntiKt10UFOCSSKSoftDropJetsBack;
     _lap(Form("[file %u] branch address setup", fileIt));
     // The declarations region that follows books every raw event-loop histogram. In the
     // plot stage a fetch miss here means the compute and plot code disagree on a name —
@@ -2918,7 +3538,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     }
 
     // Minimum cone-jet E_T for H_T sum (configurable)
-    const double ht_jet_min_et = 25.0; // [GeV]
+    const double ht_jet_min_et = 60.0; // [GeV]
 
     // Variable binning: 0–400 GeV in 10 GeV steps, 400–800 GeV in 25 GeV steps
     std::vector<Double_t> rateVsEffBins;
@@ -2963,11 +3583,10 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     // actually asks for.
     //
     // DELIBERATELY NOT used for the per-category histograms feeding the combined
-    // five-category (subjet-based) scan, which keep rateVsEffBins. That scan enumerates the
-    // PRODUCT of the categories' frontier points — 33 x 36 x 30 x 28 ~ 1e6 combinations at
-    // 5 GeV — and five times as many points per category is ~600x that, with an O(frontier)
-    // dominance test inside the innermost loop. The subjet-based thresholds therefore stay on
-    // the 5 GeV grid on purpose; see the comment on the E_T-only threshold search.
+    // five-category (subjet-based) scan, which use subjet_scan_nbins_ fixed bins over 0-500 GeV
+    // (5 GeV since 2026-11-20; 10 GeV before). That scan enumerates the PRODUCT of the
+    // categories' frontier points, so 1 GeV would be ~600x the 5 GeV combinations even with the
+    // O(log F) staircase frontier. See the comment on the E_T-only threshold search.
     std::vector<Double_t> rateVsEffBins_EtOnly;
     for (int i = 0; i <= 400; ++i) rateVsEffBins_EtOnly.push_back(i * 1.0);
     for (int i = 1; i <= 13; ++i)  rateVsEffBins_EtOnly.push_back(400.0 + i * 50.0);
@@ -3563,6 +4182,43 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         Form("H_{T} (cone jets E_{T} > %.0f GeV);H_{T} [GeV];Fraction of Events", ht_jet_min_et),
         rateVsEffBins_HT.size() - 1, rateVsEffBins_HT.data());
 
+    // Fixed-rate selections on uncalibrated WTA cone jets, per variant. The jets use the 1 GeV E_T-only grid
+    // and H_T a 5 GeV one, since the bin width rounds every threshold read off them. A state file without these
+    // (older, or made with another ht_uncalib_jet_min_et_) skips the fixed-rate plots instead of taking the
+    // strict-mode fatal miss.
+    std::vector<Double_t> fixedRateBins_HT;
+    for (int i = 0; i <= 300; ++i) fixedRateBins_HT.push_back(i * 5.0);
+    for (int i = 1; i <= 30; ++i)  fixedRateBins_HT.push_back(1500.0 + i * 50.0);
+    const TString fixedRateHTTag = TString::Format("HT%.0f", ht_uncalib_jet_min_et_);
+    const bool fixedRateStateOk = gLRJState.stage != LRJStage::kPlot ||
+        (gLRJState.stateFile && gLRJState.stateFile->Get(TString::Format("back_h_%s_WtaConeUncalib%s",
+                                                         fixedRateHTTag.Data(), fixed_rate_cone_variant_names_[0]).Data()));
+    if (!fixedRateStateOk) {
+        std::cerr << "[fixedRate] " << gLRJState.mergedPath() << " lacks the current fixed-rate histograms"
+                  << " (H_T jets > " << ht_uncalib_jet_min_et_ << " GeV); skipping their plots for this pair"
+                  << " (re-run the compute stage to get them)\n";
+        gLRJState.strict = false;
+    }
+    TH1F* sig_h_leading_WtaConeUncalib_Et[n_fixed_rate_cone_variants_];
+    TH1F* back_h_leading_WtaConeUncalib_Et[n_fixed_rate_cone_variants_];
+    TH1F* sig_h_4th_leading_WtaConeUncalib_Et[n_fixed_rate_cone_variants_];
+    TH1F* back_h_4th_leading_WtaConeUncalib_Et[n_fixed_rate_cone_variants_];
+    TH1F* sig_h_HT_WtaConeUncalib[n_fixed_rate_cone_variants_];
+    TH1F* back_h_HT_WtaConeUncalib[n_fixed_rate_cone_variants_];
+    for (int v = 0; v < n_fixed_rate_cone_variants_; ++v) {
+        const char* vn = fixed_rate_cone_variant_names_[v];
+        const TString titleLead = TString::Format("Leading WTA Cone Jet E_{T} (uncalibrated, %s);Leading WTA Cone Jet E_{T} [GeV];Events", vn);
+        const TString title4th  = TString::Format("4th Leading WTA Cone Jet E_{T} (uncalibrated, %s);4th Leading WTA Cone Jet E_{T} [GeV];Events", vn);
+        const TString titleHT   = TString::Format("H_{T} (uncalibrated %s cone jets E_{T} > %.0f GeV);H_{T} [GeV];Events", vn, ht_uncalib_jet_min_et_);
+        sig_h_leading_WtaConeUncalib_Et[v]      = bookTH1F(TString::Format("sig_h_leading_WtaConeUncalib%s_Et", vn).Data(),      titleLead.Data(), rateVsEffBins_EtOnly.size() - 1, rateVsEffBins_EtOnly.data());
+        back_h_leading_WtaConeUncalib_Et[v]     = bookTH1F(TString::Format("back_h_leading_WtaConeUncalib%s_Et", vn).Data(),     titleLead.Data(), rateVsEffBins_EtOnly.size() - 1, rateVsEffBins_EtOnly.data());
+        sig_h_4th_leading_WtaConeUncalib_Et[v]  = bookTH1F(TString::Format("sig_h_4th_leading_WtaConeUncalib%s_Et", vn).Data(),  title4th.Data(),  rateVsEffBins_EtOnly.size() - 1, rateVsEffBins_EtOnly.data());
+        back_h_4th_leading_WtaConeUncalib_Et[v] = bookTH1F(TString::Format("back_h_4th_leading_WtaConeUncalib%s_Et", vn).Data(), title4th.Data(),  rateVsEffBins_EtOnly.size() - 1, rateVsEffBins_EtOnly.data());
+        sig_h_HT_WtaConeUncalib[v]              = bookTH1F(TString::Format("sig_h_%s_WtaConeUncalib%s", fixedRateHTTag.Data(), vn).Data(),  titleHT.Data(), fixedRateBins_HT.size() - 1, fixedRateBins_HT.data());
+        back_h_HT_WtaConeUncalib[v]             = bookTH1F(TString::Format("back_h_%s_WtaConeUncalib%s", fixedRateHTTag.Data(), vn).Data(), titleHT.Data(), fixedRateBins_HT.size() - 1, fixedRateBins_HT.data());
+    }
+    if (!fixedRateStateOk) gLRJState.strict = true;
+
     TH1F* sig_h_leading_LRJ_Et_normalbinning = bookTH1F("sig_h_leading_LRJ_Et_normalbinning", "Leading LRJ Et Distribution;E_{T} [GeV];% of Leading LRJs / 25 GeV", 41, 0, 1025);
     TH1F* sig_h_subleading_LRJ_Et_normalbinning = bookTH1F("sig_h_subleading_LRJ_Et_normalbinning", "Subleading LRJ Et Distribution;E_{T} [GeV];% of Subleading LRJs / 25 GeV", 41, 0, 1025);
 
@@ -4122,20 +4778,20 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     TH1F* back_h_leading_LRJ_Et_Category7 = bookTH1F("back_h_leading_LRJ_Et_Category7", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [3 Lead, 3 Subl];% of Leading LRJs / 10 GeV", 104, 0, 1040);
 
     // For new selection sbased on 3x3 matrix of # of subjet selections. 
-    TH1F* sig_h_leading_LRJ_Et_NoConeSubjets_Lead_or_1ConeJetLead = bookTH1F("sig_h_leading_LRJ_Et_NoConeSubjets_Lead_or_1ConeJetLead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [No Cone Subjets];% of Leading LRJs / 10 GeV", 50, 0, 500);
-    TH1F* back_h_leading_LRJ_Et_NoConeSubjets_Lead_or_1ConeJetLead = bookTH1F("back_h_leading_LRJ_Et_NoConeSubjets_Lead_or_1ConeJetLead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [No Cone Subjets];% of Leading LRJs / 10 GeV", 50, 0, 500);
+    TH1F* sig_h_leading_LRJ_Et_NoConeSubjets_Lead_or_1ConeJetLead = bookTH1F("sig_h_leading_LRJ_Et_NoConeSubjets_Lead_or_1ConeJetLead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [No Cone Subjets];% of Leading LRJs / bin", subjet_scan_nbins_, 0, 500);
+    TH1F* back_h_leading_LRJ_Et_NoConeSubjets_Lead_or_1ConeJetLead = bookTH1F("back_h_leading_LRJ_Et_NoConeSubjets_Lead_or_1ConeJetLead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [No Cone Subjets];% of Leading LRJs / bin", subjet_scan_nbins_, 0, 500);
 
-    TH1F* sig_h_subleading_LRJ_Et_1ConeSubjet_Lead_or_1ConeJetLead_Sublead = bookTH1F("sig_h_subleading_LRJ_Et_1ConeSubjet_Lead_or_1ConeJetLead_Sublead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [No Cone Subjets];% of Leading LRJs / 10 GeV", 50, 0, 500);
-    TH1F* back_h_subleading_LRJ_Et_1ConeSubjet_Lead_or_1ConeJetLead_Sublead = bookTH1F("back_h_subleading_LRJ_Et_1ConeSubjet_Lead_or_1ConeJetLead_Sublead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [No Cone Subjets];% of Leading LRJs / 10 GeV", 50, 0, 500);
+    TH1F* sig_h_subleading_LRJ_Et_1ConeSubjet_Lead_or_1ConeJetLead_Sublead = bookTH1F("sig_h_subleading_LRJ_Et_1ConeSubjet_Lead_or_1ConeJetLead_Sublead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [No Cone Subjets];% of Leading LRJs / bin", subjet_scan_nbins_, 0, 500);
+    TH1F* back_h_subleading_LRJ_Et_1ConeSubjet_Lead_or_1ConeJetLead_Sublead = bookTH1F("back_h_subleading_LRJ_Et_1ConeSubjet_Lead_or_1ConeJetLead_Sublead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [No Cone Subjets];% of Leading LRJs / bin", subjet_scan_nbins_, 0, 500);
 
-    TH1F* sig_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Lead  = bookTH1F("sig_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Lead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [>= 2 Cone Subjets];% of Leading LRJs / 10 GeV", 50, 0, 500);
-    TH1F* back_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Lead = bookTH1F("back_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Lead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [>= 2 Cone Subjets];% of Leading LRJs / 10 GeV", 50, 0, 500);
+    TH1F* sig_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Lead  = bookTH1F("sig_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Lead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [>= 2 Cone Subjets];% of Leading LRJs / bin", subjet_scan_nbins_, 0, 500);
+    TH1F* back_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Lead = bookTH1F("back_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Lead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [>= 2 Cone Subjets];% of Leading LRJs / bin", subjet_scan_nbins_, 0, 500);
 
-    TH1F* sig_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Sublead = bookTH1F("sig_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Sublead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [>= 2 Cone Subjets];% of Leading LRJs / 10 GeV", 50, 0, 500);
-    TH1F* back_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Sublead = bookTH1F("back_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Sublead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [>= 2 Cone Subjets];% of Leading LRJs / 10 GeV", 50, 0, 500);
+    TH1F* sig_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Sublead = bookTH1F("sig_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Sublead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [>= 2 Cone Subjets];% of Leading LRJs / bin", subjet_scan_nbins_, 0, 500);
+    TH1F* back_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Sublead = bookTH1F("back_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Sublead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [>= 2 Cone Subjets];% of Leading LRJs / bin", subjet_scan_nbins_, 0, 500);
 
-    TH1F* sig_h_subleading_LRJ_Et_WithGrEq2ConeSubjet_Lead_Sublead = bookTH1F("sig_h_subleading_LRJ_Et_WithGrEq2ConeSubjet_Lead_Sublead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [>= 2 Cone Subjets];% of Leading LRJs / 10 GeV", 50, 0, 500);
-    TH1F* back_h_subleading_LRJ_Et_WithGrEq2ConeSubjet_Lead_Sublead = bookTH1F("back_h_subleading_LRJ_Et_WithGrEq2ConeSubjet_Lead_Sublead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [>= 2 Cone Subjets];% of Leading LRJs / 10 GeV", 50, 0, 500);
+    TH1F* sig_h_subleading_LRJ_Et_WithGrEq2ConeSubjet_Lead_Sublead = bookTH1F("sig_h_subleading_LRJ_Et_WithGrEq2ConeSubjet_Lead_Sublead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [>= 2 Cone Subjets];% of Leading LRJs / bin", subjet_scan_nbins_, 0, 500);
+    TH1F* back_h_subleading_LRJ_Et_WithGrEq2ConeSubjet_Lead_Sublead = bookTH1F("back_h_subleading_LRJ_Et_WithGrEq2ConeSubjet_Lead_Sublead", "Leading LRJ Et Distribution;JetTagger Lead. LRJ E_{T} [>= 2 Cone Subjets];% of Leading LRJs / bin", subjet_scan_nbins_, 0, 500);
 
     // 2D (ET, constituent mass) scan histograms for cats A, B, C
     TH2F* sig_h2_cat0_Et_vs_ConstituentMass = bookTH2F("sig_h2_cat0_Et_vs_ConstituentMass",
@@ -5260,6 +5916,13 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     std::vector<double> sig_leadConeEt_perEvt(num_processed_events_signal, 0.0);
     std::vector<double> sig_4thConeEt_perEvt(num_processed_events_signal, 0.0);
     std::vector<double> sig_HT_perEvt(num_processed_events_signal, 0.0);
+    // Uncalibrated WTA cone jets per signal event and variant (fixed-rate selections): four leading E_T, H_T
+    std::vector<std::array<double, 4>> sig_coneUncalibEt_perEvt[n_fixed_rate_cone_variants_];
+    std::vector<double> sig_coneUncalibHT_perEvt[n_fixed_rate_cone_variants_];
+    for (int v = 0; v < n_fixed_rate_cone_variants_; ++v) {
+        sig_coneUncalibEt_perEvt[v].assign(num_processed_events_signal, std::array<double, 4>{});
+        sig_coneUncalibHT_perEvt[v].assign(num_processed_events_signal, 0.0);
+    }
 
     std::vector<double> back_leadLRJEt_perEvt(num_processed_events_background, 0.0);
     std::vector<double> back_leadConeEt_perEvt(num_processed_events_background, 0.0);
@@ -5272,14 +5935,28 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     // across the stage boundary on the per-event cache tree. -1 = no offline LRJ.
     std::vector<double> back_offlineLeadEt_perEvt(num_processed_events_background, -1.0);
     std::vector<double> back_offlineLeadMass_perEvt(num_processed_events_background, -1.0);
+    // Fixed-rate unique / shared rates: uncalibrated cone jets per variant (four leading E_T, H_T) and the tagger
+    // subleading LRJ E_T, from background loop 1; they cross to the plot stage on the per-event cache tree
+    std::vector<std::array<double, 4>> back_coneUncalibEt_perEvt[n_fixed_rate_cone_variants_];
+    std::vector<double> back_coneUncalibHT_perEvt[n_fixed_rate_cone_variants_];
+    for (int v = 0; v < n_fixed_rate_cone_variants_; ++v) {
+        back_coneUncalibEt_perEvt[v].assign(num_processed_events_background, std::array<double, 4>{});
+        back_coneUncalibHT_perEvt[v].assign(num_processed_events_background, 0.0);
+    }
+    std::vector<double> back_sublLRJEt_perEvt(num_processed_events_background, 0.0);
+    std::vector<double> back_gFexSimLeadEt_perEvt(num_processed_events_background, 0.0);   // gFEX (resim) leading LRJ E_T
+    // HLT LRJ study: HLT and offline SoftDrop LRJ quantities per background event (index HltLRJVar), from background loop 1;
+    // they cross to the plot stage on the per-event cache tree
+    std::vector<double> back_hltLRJ_perEvt[kNHltLRJVars];
+    for (int v = 0; v < kNHltLRJVars; ++v) back_hltLRJ_perEvt[v].assign(num_processed_events_background, hltLRJVarDefault(v));
     //std::cout << "fileIt : " << fileIt << "\n";
-    // Extract algorithm config from the jet tagger file name, starting after "14TeV_"
+    // Extract algorithm config from the jet tagger file name, starting after "14TeV_" (mc21) or "13p6TeV_" (mc23)
     // This gives a directory name based on algorithm parameters rather than signal sample name.
     {
-        std::string key = "14TeV_";
+        std::string key = "TeV_";
         size_t pos = signalFiles[fileIt].second.find(key);
         if (pos != std::string::npos) {
-            size_t start = pos + key.length(); // skip "14TeV_"; result starts with "rMerge_"
+            size_t start = pos + key.length(); // skip "TeV_"; result starts with the sample name
             size_t end   = signalFiles[fileIt].second.rfind(".root");
             if (end != std::string::npos && end > start) {
                 // Uncalibrated pairs get a suffix: both productions share this name, and it is
@@ -5291,7 +5968,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
                 std::cerr << ".root not found or too early in string.\n";
             }
         } else {
-            std::cerr << "\"14TeV_\" not found in background jet tagger file name.\n";
+            std::cerr << "\"TeV_\" not found in background jet tagger file name.\n";
         }
     }
 
@@ -5319,21 +5996,21 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         jetTaggerLRJsSignal->GetEntry(iEvt);
         jetTaggerLeadingLRJsSignal->GetEntry(iEvt);
         jetTaggerSubleadingLRJsSignal->GetEntry(iEvt);
-        gFexLeadingLRJTreeSignal->GetEntry(iEvt);
-        gFexSRJTreeSignal->GetEntry(iEvt);
-        gFexSubleadingLRJTreeSignal->GetEntry(iEvt);
+        if (gFexLeadingLRJTreeSignal) gFexLeadingLRJTreeSignal->GetEntry(iEvt);
+        if (gFexSRJTreeSignal) gFexSRJTreeSignal->GetEntry(iEvt);
+        if (gFexSubleadingLRJTreeSignal) gFexSubleadingLRJTreeSignal->GetEntry(iEvt);
         gFexLeadingLRJSimTreeSignal->GetEntry(iEvt);
         gFexSubleadingLRJSimTreeSignal->GetEntry(iEvt);
-        jFexLeadingLRJTreeSignal->GetEntry(iEvt);
-        jFexSubleadingLRJTreeSignal->GetEntry(iEvt);
-        jFexLeadingSRJTreeSignal->GetEntry(iEvt);
+        if (jFexLeadingLRJTreeSignal) jFexLeadingLRJTreeSignal->GetEntry(iEvt);
+        if (jFexSubleadingLRJTreeSignal) jFexSubleadingLRJTreeSignal->GetEntry(iEvt);
+        if (jFexLeadingSRJTreeSignal) jFexLeadingSRJTreeSignal->GetEntry(iEvt);
         jFexLeadingSRJSimTreeSignal->GetEntry(iEvt);
         jFexSRJSimTreeSignal->GetEntry(iEvt);
-        jFexSRJTreeSignal->GetEntry(iEvt);
+        if (jFexSRJTreeSignal) jFexSRJTreeSignal->GetEntry(iEvt);
         gFexSRJSimTreeSignal->GetEntry(iEvt);
         gFexLeadingSRJSimTreeSignal->GetEntry(iEvt);
-        gFexSRJTreeSignal->GetEntry(iEvt);
-        gFexLeadingSRJTreeSignal->GetEntry(iEvt);
+        if (gFexSRJTreeSignal) gFexSRJTreeSignal->GetEntry(iEvt);
+        if (gFexLeadingSRJTreeSignal) gFexLeadingSRJTreeSignal->GetEntry(iEvt);
         jFexSubleadingSRJSimTreeSignal->GetEntry(iEvt);
         gepWTAConeCellsTowersJetsTreeSignal->GetEntry(iEvt);
         gepLeadingWTAConeCellsTowersEtaSKJetsTreeSignal->GetEntry(iEvt);
@@ -5378,6 +6055,20 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             sig_h_HT_WtaCone->Fill(ht_sig);
             sig_HT_perEvt[iEvt] = ht_sig;
         }
+        // Uncalibrated WTA cone jets (fixed-rate selections)
+        for (int v = 0; v < n_fixed_rate_cone_variants_; ++v) {
+            if (!fixedRateConeAvailable[v]) continue;
+            fixedRateConeTreeSignal[v]->GetEntry(iEvt);
+            const std::vector<double>& coneEt = **fixedRateConeEtSignal[v];
+            const std::array<double, 4> top = leadingFourEt(coneEt);
+            double ht = 0.0;
+            for (double e : coneEt) if (e > ht_uncalib_jet_min_et_) ht += e;
+            sig_coneUncalibEt_perEvt[v][iEvt] = top;
+            sig_coneUncalibHT_perEvt[v][iEvt] = ht;
+            sig_h_leading_WtaConeUncalib_Et[v]->Fill(top[0]);
+            sig_h_4th_leading_WtaConeUncalib_Et[v]->Fill(top[3]);
+            sig_h_HT_WtaConeUncalib[v]->Fill(ht);
+        }
         sig_leadLRJEt_perEvt[iEvt] = jetTaggerLeadingLRJEtValuesSignal->at(0);
         sig_h_leading_LRJ_Et->Fill(jetTaggerLeadingLRJEtValuesSignal->at(0));
         //if(iEvt < 500) std::cout << "jetTaggerLeadingLRJEtValuesSignal->at(0): " << jetTaggerLeadingLRJEtValuesSignal->at(0) << "\n";
@@ -5393,8 +6084,8 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         sig_h_leading_LRJ_Et_normalbinning->Fill(jetTaggerLeadingLRJEtValuesSignal->at(0));
         sig_h_subleading_LRJ_Et_normalbinning->Fill(jetTaggerSubleadingLRJEtValuesSignal->at(0));
 
-        sig_h_gFEX_leading_LRJ_Et->Fill(gFexLRJLeadingEtValuesSignal->at(0));
-        sig_h_gFEX_subleading_LRJ_Et->Fill(gFexLRJSubleadingEtValuesSignal->at(0));
+        if (!gFexLRJLeadingEtValuesSignal->empty()) sig_h_gFEX_leading_LRJ_Et->Fill(gFexLRJLeadingEtValuesSignal->at(0));
+        if (!gFexLRJSubleadingEtValuesSignal->empty()) sig_h_gFEX_subleading_LRJ_Et->Fill(gFexLRJSubleadingEtValuesSignal->at(0));
         if (gFexLRJSimLeadingEtValuesSignal->size() > 0)
             sig_h_gFEX_Sim_leading_LRJ_Et->Fill(gFexLRJSimLeadingEtValuesSignal->at(0));
         if (gFexLRJSimSubleadingEtValuesSignal->size() > 0)
@@ -5484,20 +6175,20 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         jetTaggerLRJsBack->GetEntry(iEvt);
         jetTaggerLeadingLRJsBack->GetEntry(iEvt);
         jetTaggerSubleadingLRJsBack->GetEntry(iEvt);
-        gFexLeadingLRJTreeBack->GetEntry(iEvt);
-        gFexSRJTreeBack->GetEntry(iEvt);
-        gFexSubleadingLRJTreeBack->GetEntry(iEvt);
+        if (gFexLeadingLRJTreeBack) gFexLeadingLRJTreeBack->GetEntry(iEvt);
+        if (gFexSRJTreeBack) gFexSRJTreeBack->GetEntry(iEvt);
+        if (gFexSubleadingLRJTreeBack) gFexSubleadingLRJTreeBack->GetEntry(iEvt);
         gFexLeadingLRJSimTreeBack->GetEntry(iEvt);
         gFexSubleadingLRJSimTreeBack->GetEntry(iEvt);
-        jFexLeadingLRJTreeBack->GetEntry(iEvt);
-        jFexSubleadingLRJTreeBack->GetEntry(iEvt);
+        if (jFexLeadingLRJTreeBack) jFexLeadingLRJTreeBack->GetEntry(iEvt);
+        if (jFexSubleadingLRJTreeBack) jFexSubleadingLRJTreeBack->GetEntry(iEvt);
         jFexLeadingSRJSimTreeBack->GetEntry(iEvt);
-        jFexSRJTreeBack->GetEntry(iEvt);
+        if (jFexSRJTreeBack) jFexSRJTreeBack->GetEntry(iEvt);
         jFexSRJSimTreeBack->GetEntry(iEvt);
         gFexSRJSimTreeBack->GetEntry(iEvt);
         gFexLeadingSRJSimTreeBack->GetEntry(iEvt);
-        gFexLeadingSRJTreeBack->GetEntry(iEvt);
-        jFexLeadingSRJTreeBack->GetEntry(iEvt);
+        if (gFexLeadingSRJTreeBack) gFexLeadingSRJTreeBack->GetEntry(iEvt);
+        if (jFexLeadingSRJTreeBack) jFexLeadingSRJTreeBack->GetEntry(iEvt);
         gepWTAConeCellsTowersJetsTreeBack->GetEntry(iEvt);
         gepLeadingWTAConeCellsTowersJetsTreeBack->GetEntry(iEvt);
         eventInfoTreeBack->GetEntry(iEvt);
@@ -5528,7 +6219,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         //if(iEvt < 500) std::cout << "passHSTPValuesBack: " << passHSTPValuesBack << "\n";
         
 
-        double backgroundEventWeight = eventWeightsValuesBack->at(0);
+        double backgroundEventWeight = rescaledBackgroundWeight(eventWeightsValuesBack->at(0), bkgWeightRescale, sampleJZSliceValuesBack);
 
         // JZ0-only fills (no HSTP requirement) for rate comparison
         if (sampleJZSliceValuesBack == 0) {
@@ -5536,7 +6227,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
                 ? gepWTAConeCellsTowersJetspTValuesBack->at(0) : 0.0;
             back_h_leading_LRJ_Et_JZ0->Fill(jetTaggerLeadingLRJEtValuesBack->at(0), backgroundEventWeight);
             back_h_leading_WtaCone_Et_JZ0->Fill(et_leadConeJZ0, backgroundEventWeight);
-            back_h_gFEX_leading_LRJ_Et_JZ0->Fill(gFexLRJLeadingEtValuesBack->at(0), backgroundEventWeight);
+            if (!gFexLRJLeadingEtValuesBack->empty()) back_h_gFEX_leading_LRJ_Et_JZ0->Fill(gFexLRJLeadingEtValuesBack->at(0), backgroundEventWeight);
             if (gFexLRJSimLeadingEtValuesBack->size() > 0)
                 back_h_gFEX_Sim_leading_LRJ_Et_JZ0->Fill(gFexLRJSimLeadingEtValuesBack->at(0), backgroundEventWeight);
             // 4th-leading cone jet fills 0 when the event has fewer than 4 jets, matching the
@@ -5546,7 +6237,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
                     ? gepWTAConeCellsTowersJetspTValuesBack->at(3) : 0.0,
                 backgroundEventWeight);
             if (gFexSRJLeadingEtValuesBack->size() > 0)
-                back_h_gFEX_leading_SRJ_Et_JZ0->Fill(gFexSRJLeadingEtValuesBack->at(0), backgroundEventWeight);
+                if (!gFexSRJLeadingEtValuesBack->empty()) back_h_gFEX_leading_SRJ_Et_JZ0->Fill(gFexSRJLeadingEtValuesBack->at(0), backgroundEventWeight);
             if (jFexSRJLeadingEtValuesBack->size() > 0)
                 back_h_jFEX_leading_SRJ_Et_JZ0->Fill(jFexSRJLeadingEtValuesBack->at(0), backgroundEventWeight);
             if (jFexSRJEtValuesBack->size() > 3)
@@ -5664,11 +6355,11 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         } 
 
         if(gepWTAConeCellsTowersJetspTValuesBack->size() >= 4){
-            back_h_4th_leading_WtaCone_Et->Fill(gepWTAConeCellsTowersJetspTValuesBack->at(3), eventWeightsValuesBack->at(0));
+            back_h_4th_leading_WtaCone_Et->Fill(gepWTAConeCellsTowersJetspTValuesBack->at(3), rescaledBackgroundWeight(eventWeightsValuesBack->at(0), bkgWeightRescale, sampleJZSliceValuesBack));
             //if(gepWTAConeCellsTowersJetspTValuesBack->at(3) > 500.0) std::cout << "background 4th lead. cone jet > 500 GeV" << "\n";
         }
         else{
-            back_h_4th_leading_WtaCone_Et->Fill(0.0, eventWeightsValuesBack->at(0));
+            back_h_4th_leading_WtaCone_Et->Fill(0.0, rescaledBackgroundWeight(eventWeightsValuesBack->at(0), bkgWeightRescale, sampleJZSliceValuesBack));
         }
         // Leading cone jet (single-jet trigger)
         {
@@ -5690,8 +6381,39 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             back_h_HT_WtaCone->Fill(ht_back, backgroundEventWeight);
             back_HT_perEvt[iEvt] = ht_back;
         }
+        // Uncalibrated WTA cone jets (fixed-rate selections), after the same HSTP / spike vetoes as above
+        for (int v = 0; v < n_fixed_rate_cone_variants_; ++v) {
+            if (!fixedRateConeAvailable[v]) continue;
+            fixedRateConeTreeBack[v]->GetEntry(iEvt);
+            const std::vector<double>& coneEt = **fixedRateConeEtBack[v];
+            const std::array<double, 4> top = leadingFourEt(coneEt);
+            double ht = 0.0;
+            for (double e : coneEt) if (e > ht_uncalib_jet_min_et_) ht += e;
+            back_h_leading_WtaConeUncalib_Et[v]->Fill(top[0], backgroundEventWeight);
+            back_h_4th_leading_WtaConeUncalib_Et[v]->Fill(top[3], backgroundEventWeight);
+            back_h_HT_WtaConeUncalib[v]->Fill(ht, backgroundEventWeight);
+            back_coneUncalibEt_perEvt[v][iEvt] = top;
+            back_coneUncalibHT_perEvt[v][iEvt] = ht;
+        }
+        back_sublLRJEt_perEvt[iEvt] = jetTaggerSubleadingLRJEtValuesBack->size() > 0 ? jetTaggerSubleadingLRJEtValuesBack->at(0) : 0.0;
+        back_gFexSimLeadEt_perEvt[iEvt] = gFexLRJSimLeadingEtValuesBack->size() > 0 ? gFexLRJSimLeadingEtValuesBack->at(0) : 0.0;
         back_leadLRJEt_perEvt[iEvt] = jetTaggerLeadingLRJEtValuesBack->at(0);
         back_weight_perEvt[iEvt]    = backgroundEventWeight;
+        // HLT LRJ study: HLT and offline SoftDrop LRJs, after the same HSTP / spike vetoes as the weight
+        if (hltLRJTreeBack) {
+            hltLRJTreeBack->GetEntry(iEvt);
+            double hv[kNHltLRJVars];
+            hltLRJFill(hv, hltLRJEtValuesBack, hltLRJEtaValuesBack, hltLRJMassValuesBack);
+            for (int v = kHltLeadEt; v <= kHltSublEtMass; ++v) back_hltLRJ_perEvt[v][iEvt] = hv[v];
+        }
+        if (hltOffSDLeadTreeBack && hltOffSDSublTreeBack) {
+            hltOffSDLeadTreeBack->GetEntry(iEvt);
+            hltOffSDSublTreeBack->GetEntry(iEvt);
+            back_hltLRJ_perEvt[kOffSDLeadEt][iEvt]   = FirstOrSentinel(offlineSDLeadingEtValuesBack);
+            back_hltLRJ_perEvt[kOffSDLeadMass][iEvt] = FirstOrSentinel(offlineSDLeadingMassValuesBack);
+            back_hltLRJ_perEvt[kOffSDSublEt][iEvt]   = FirstOrSentinel(offlineSDSubleadingEtValuesBack);
+            back_hltLRJ_perEvt[kOffSDSublMass][iEvt] = FirstOrSentinel(offlineSDSubleadingMassValuesBack);
+        }
 
         sumOfBackgroundEventWeight += backgroundEventWeight;
 
@@ -5718,8 +6440,8 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         back_h_leading_LRJ_Et_normalbinning->Fill(jetTaggerLeadingLRJEtValuesBack->at(0), backgroundEventWeight); 
         back_h_subleading_LRJ_Et_normalbinning->Fill(jetTaggerSubleadingLRJEtValuesBack->at(0), backgroundEventWeight);
 
-        back_h_gFEX_leading_LRJ_Et->Fill(gFexLRJLeadingEtValuesBack->at(0), backgroundEventWeight);
-        back_h_gFEX_subleading_LRJ_Et->Fill(gFexLRJSubleadingEtValuesBack->at(0), backgroundEventWeight);
+        if (!gFexLRJLeadingEtValuesBack->empty()) back_h_gFEX_leading_LRJ_Et->Fill(gFexLRJLeadingEtValuesBack->at(0), backgroundEventWeight);
+        if (!gFexLRJSubleadingEtValuesBack->empty()) back_h_gFEX_subleading_LRJ_Et->Fill(gFexLRJSubleadingEtValuesBack->at(0), backgroundEventWeight);
         if (gFexLRJSimLeadingEtValuesBack->size() > 0)
             back_h_gFEX_Sim_leading_LRJ_Et->Fill(gFexLRJSimLeadingEtValuesBack->at(0), backgroundEventWeight);
         if (gFexLRJSimSubleadingEtValuesBack->size() > 0)
@@ -5751,7 +6473,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         if (gFexSRJSimEtValuesBack->size() > 3)
             back_h_gFEX_Sim_4thleading_SRJ_Et->Fill(clamp200(gFexSRJSimEtValuesBack->at(3)), backgroundEventWeight);
         if(gFexSRJLeadingEtValuesBack->size() > 0)
-            back_h_gFEX_leading_SRJ_Et->Fill(gFexSRJLeadingEtValuesBack->at(0), backgroundEventWeight);
+            if (!gFexSRJLeadingEtValuesBack->empty()) back_h_gFEX_leading_SRJ_Et->Fill(gFexSRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         if (gFexSRJEtValuesBack->size() > 3)
             back_h_gFEX_4thleading_SRJ_Et->Fill(clamp200(gFexSRJEtValuesBack->at(3)), backgroundEventWeight);
 
@@ -7635,12 +8357,12 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         truthAntiKt4TruthDressedWZJetsSignal->GetEntry(i);
         leadingTruthAntiKt4TruthDressedWZJetsSignal->GetEntry(i);
         subleadingTruthAntiKt4TruthDressedWZJetsSignal->GetEntry(i);
-        gFexLeadingLRJTreeSignal->GetEntry(i);
-        gFexSRJTreeSignal->GetEntry(i);
-        jFexLeadingLRJTreeSignal->GetEntry(i);
-        jFexLeadingSRJTreeSignal->GetEntry(i);
-        jFexSubleadingSRJTreeSignal->GetEntry(i);
-        gFexSubleadingLRJTreeSignal->GetEntry(i);
+        if (gFexLeadingLRJTreeSignal) gFexLeadingLRJTreeSignal->GetEntry(i);
+        if (gFexSRJTreeSignal) gFexSRJTreeSignal->GetEntry(i);
+        if (jFexLeadingLRJTreeSignal) jFexLeadingLRJTreeSignal->GetEntry(i);
+        if (jFexLeadingSRJTreeSignal) jFexLeadingSRJTreeSignal->GetEntry(i);
+        if (jFexSubleadingSRJTreeSignal) jFexSubleadingSRJTreeSignal->GetEntry(i);
+        if (gFexSubleadingLRJTreeSignal) gFexSubleadingLRJTreeSignal->GetEntry(i);
         //topo422TreeSignal->GetEntry(i);  // disabled: no longer written by HERNTupler
         gepBasicClustersTreeSignal->GetEntry(i);
         gepCellsTowersTreeSignal->GetEntry(i);
@@ -7655,7 +8377,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         gepSubleadingWTAConeBasicClustersJetsTreeSignal->GetEntry(i);
         truthbTreeSignal->GetEntry(i);
         truthHiggsTreeSignal->GetEntry(i);
-        jFexSRJTreeSignal->GetEntry(i);
+        if (jFexSRJTreeSignal) jFexSRJTreeSignal->GetEntry(i);
         truthbTreeSignal->GetEntry(i);
         inTimeAntiKt4TruthJetsTreeSignal->GetEntry(i);
         outOfTimeAntiKt4TruthJetsTreeSignal->GetEntry(i);
@@ -7664,13 +8386,13 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         gFexLeadingLRJSimTreeSignal->GetEntry(i);
         gFexSubleadingLRJSimTreeSignal->GetEntry(i);
         jFexSRJSimTreeSignal->GetEntry(i);
-        jFexSRJTreeSignal->GetEntry(i);
+        if (jFexSRJTreeSignal) jFexSRJTreeSignal->GetEntry(i);
         jFexLeadingSRJSimTreeSignal->GetEntry(i);
         gFexSRJSimTreeSignal->GetEntry(i);
         gFexLeadingSRJSimTreeSignal->GetEntry(i);
-        gFexSRJTreeSignal->GetEntry(i);
-        gFexLeadingSRJTreeSignal->GetEntry(i);
-        jFexLeadingSRJTreeSignal->GetEntry(i);
+        if (gFexSRJTreeSignal) gFexSRJTreeSignal->GetEntry(i);
+        if (gFexLeadingSRJTreeSignal) gFexLeadingSRJTreeSignal->GetEntry(i);
+        if (jFexLeadingSRJTreeSignal) jFexLeadingSRJTreeSignal->GetEntry(i);
 
         // Pointer aliases for tower/cone collections — select SK or non-SK based on useSoftKiller
         std::vector<double>* const towEtSig      = useSoftKiller ? gepCellsTowersSKEtValuesSignal      : gepCellsTowersEtValuesSignal;
@@ -8815,10 +9537,10 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         const double gFexSimLeadEtDiagSig  = hasGFexSimLeadDiagSig ? gFexLRJSimLeadingEtValuesSignal->at(0) : 0.0;
         if (hasGFexSimLeadDiagSig)
             sig_h_leading_LRJ_gFexLRJ_deltaEt->Fill(gFexSimLeadEtDiagSig - jetTaggerLeadingLRJEtValuesSignal->at(0));
-        sig_h_leading_offlineLRJ_gFexLRJ_deltaEt->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0) - gFexLRJLeadingEtValuesSignal->at(0));
+        if (!gFexLRJLeadingEtValuesSignal->empty()) sig_h_leading_offlineLRJ_gFexLRJ_deltaEt->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0) - gFexLRJLeadingEtValuesSignal->at(0));
         if (hasGFexSimLeadDiagSig)
             sig_h_leading_offlineLRJ_gFexLRJ_deltaEt_resim->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0) - gFexSimLeadEtDiagSig);
-        sig_h_leading_offlineLRJ_jFexLRJ_deltaEt->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0) - jFexLRJLeadingEtValuesSignal->at(0));
+        if (!jFexLRJLeadingEtValuesSignal->empty()) sig_h_leading_offlineLRJ_jFexLRJ_deltaEt->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0) - jFexLRJLeadingEtValuesSignal->at(0));
         sig_h_leading_LRJ_offlineLRJ_deltaEt->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0) - jetTaggerLeadingLRJEtValuesSignal->at(0));
 
         sigJetTaggerLeadingLRJEtvsSubleadingLRJEt->Fill(jetTaggerLeadingLRJEtValuesSignal->at(0), jetTaggerSubleadingLRJEtValuesSignal->at(0));
@@ -8828,7 +9550,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             sig_h_leading_LRJ_gFexLRJ_Et_resolution->Fill((gFexSimLeadEtDiagSig - jetTaggerLeadingLRJEtValuesSignal->at(0)) / gFexSimLeadEtDiagSig);
         if (hasGFexSimLeadDiagSig)
             sig_h_leading_offlineLRJ_gFexLRJ_Et_resolution->Fill((recoAntiKt10LRJLeadingEtValuesSignal->at(0) - gFexSimLeadEtDiagSig)/recoAntiKt10LRJLeadingEtValuesSignal->at(0));
-        sig_h_leading_offlineLRJ_jFexLRJ_Et_resolution->Fill((recoAntiKt10LRJLeadingEtValuesSignal->at(0) - jFexLRJLeadingEtValuesSignal->at(0))/recoAntiKt10LRJLeadingEtValuesSignal->at(0));
+        if (!jFexLRJLeadingEtValuesSignal->empty()) sig_h_leading_offlineLRJ_jFexLRJ_Et_resolution->Fill((recoAntiKt10LRJLeadingEtValuesSignal->at(0) - jFexLRJLeadingEtValuesSignal->at(0))/recoAntiKt10LRJLeadingEtValuesSignal->at(0));
         sig_h_leading_LRJ_offlineLRJ_Et_resolution->Fill((recoAntiKt10LRJLeadingEtValuesSignal->at(0) - jetTaggerLeadingLRJEtValuesSignal->at(0)) / recoAntiKt10LRJLeadingEtValuesSignal->at(0)); 
 
         sig_h_lead_sublead_LRJ_deltaR->Fill(sqrt(calcDeltaR2(sig_LRJ_Eta[i][0], sig_LRJ_Phi[i][0], sig_LRJ_Eta[i][1], sig_LRJ_Phi[i][1])));
@@ -9136,7 +9858,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             if(sig_LRJ_Et[i][0] >= jetTagger_10kHz_Threshold_Leading || sig_LRJ_Et[i][1] >= jetTagger_10kHz_Threshold_Leading){
                 sig_h_offlineLRJ_Et_num_jetTagger->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
             }
-            if(gFexLRJLeadingEtValuesSignal->at(0) >= gFEX_10kHz_Threshold_Leading){
+            if(!gFexLRJLeadingEtValuesSignal->empty() && gFexLRJLeadingEtValuesSignal->at(0) >= gFEX_10kHz_Threshold_Leading){
                 sig_h_offlineLRJ_Et_num_gFEX->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
             }
             if(gFexLRJSimLeadingEtValuesSignal->size() > 0 && gFexLRJSimLeadingEtValuesSignal->at(0) >= gFEX_Sim_10kHz_Threshold_Leading){
@@ -9145,7 +9867,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             if(sig_LRJ_Et[i][0] >= jetTagger_40kHz_Threshold_Leading || sig_LRJ_Et[i][1] >= jetTagger_40kHz_Threshold_Leading){
                 sig_h_offlineLRJ_Et_num_jetTagger_40kHz->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
             }
-            if(gFexLRJLeadingEtValuesSignal->at(0) >= gFEX_40kHz_Threshold_Leading){
+            if(!gFexLRJLeadingEtValuesSignal->empty() && gFexLRJLeadingEtValuesSignal->at(0) >= gFEX_40kHz_Threshold_Leading){
                 sig_h_offlineLRJ_Et_num_gFEX_40kHz->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
             }
             if(gFexLRJSimLeadingEtValuesSignal->size() > 0 && gFexLRJSimLeadingEtValuesSignal->at(0) >= gFEX_Sim_40kHz_Threshold_Leading){
@@ -9383,52 +10105,52 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             }
             
             // Fill jFEX Signal Trigger Efficiencies (first 1 jet)
-            if(jFexLRJLeadingEtValuesSignal->at(0) >= 50.0){
+            if(!jFexLRJLeadingEtValuesSignal->empty() && jFexLRJLeadingEtValuesSignal->at(0) >= 50.0){
                 sig_h_offlineLRJ_Et_num50_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
             }
             sig_h_offlineLRJ_Et_denom50_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
 
-            if(jFexLRJLeadingEtValuesSignal->at(0) >= 100.0){
+            if(!jFexLRJLeadingEtValuesSignal->empty() && jFexLRJLeadingEtValuesSignal->at(0) >= 100.0){
                 sig_h_offlineLRJ_Et_num100_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
             }
             sig_h_offlineLRJ_Et_denom100_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
 
-            if(jFexLRJLeadingEtValuesSignal->at(0) >= 150.0){
+            if(!jFexLRJLeadingEtValuesSignal->empty() && jFexLRJLeadingEtValuesSignal->at(0) >= 150.0){
                 sig_h_offlineLRJ_Et_num150_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
             }
             sig_h_offlineLRJ_Et_denom150_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
 
-            if(jFexLRJLeadingEtValuesSignal->at(0) >= 200.0){
+            if(!jFexLRJLeadingEtValuesSignal->empty() && jFexLRJLeadingEtValuesSignal->at(0) >= 200.0){
                 sig_h_offlineLRJ_Et_num200_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
             }
             sig_h_offlineLRJ_Et_denom200_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
 
-            if(jFexLRJLeadingEtValuesSignal->at(0) >= 250.0){
+            if(!jFexLRJLeadingEtValuesSignal->empty() && jFexLRJLeadingEtValuesSignal->at(0) >= 250.0){
                 sig_h_offlineLRJ_Et_num250_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
             }
             sig_h_offlineLRJ_Et_denom250_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
 
-            if(jFexLRJLeadingEtValuesSignal->at(0) >= 300.0){
+            if(!jFexLRJLeadingEtValuesSignal->empty() && jFexLRJLeadingEtValuesSignal->at(0) >= 300.0){
                 sig_h_offlineLRJ_Et_num300_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
             }
             sig_h_offlineLRJ_Et_denom300_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
 
-            if(jFexLRJLeadingEtValuesSignal->at(0) >= 350.0){
+            if(!jFexLRJLeadingEtValuesSignal->empty() && jFexLRJLeadingEtValuesSignal->at(0) >= 350.0){
                 sig_h_offlineLRJ_Et_num350_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
             }
             sig_h_offlineLRJ_Et_denom350_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
 
-            if(jFexLRJLeadingEtValuesSignal->at(0) >= 400.0){
+            if(!jFexLRJLeadingEtValuesSignal->empty() && jFexLRJLeadingEtValuesSignal->at(0) >= 400.0){
                 sig_h_offlineLRJ_Et_num400_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
             }
             sig_h_offlineLRJ_Et_denom400_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
 
-            if(jFexLRJLeadingEtValuesSignal->at(0) >= 450.0){
+            if(!jFexLRJLeadingEtValuesSignal->empty() && jFexLRJLeadingEtValuesSignal->at(0) >= 450.0){
                 sig_h_offlineLRJ_Et_num450_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
             }
             sig_h_offlineLRJ_Et_denom450_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
 
-            if(jFexLRJLeadingEtValuesSignal->at(0) >= 500.0){
+            if(!jFexLRJLeadingEtValuesSignal->empty() && jFexLRJLeadingEtValuesSignal->at(0) >= 500.0){
                 sig_h_offlineLRJ_Et_num500_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
             }
             sig_h_offlineLRJ_Et_denom500_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesSignal->at(0));
@@ -9543,7 +10265,8 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         }
 
         if(i == evDisplay0Sig_){
-            if(recoAntiKt10LRJSubleadingEtValuesSignal->size() > 0 && jFexSRJEtaValuesSignal->size() >= 6){
+            if(recoAntiKt10LRJSubleadingEtValuesSignal->size() > 0 && jFexSRJEtaValuesSignal->size() >= 6
+               && !gFexLRJLeadingEtaValuesSignal->empty() && !gFexLRJSubleadingEtaValuesSignal->empty()){
                 displayEv0Sig_ = true;
                 jFexSeedPositionsSigEv0.push_back(std::make_pair(jFexSRJEtaValuesSignal->at(0), jFexSRJPhiValuesSignal->at(0)));
                 jFexSeedPositionsSigEv0.push_back(std::make_pair(jFexSRJEtaValuesSignal->at(1), jFexSRJPhiValuesSignal->at(1)));
@@ -9581,7 +10304,8 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         }
 
         if(i == evDisplay1Sig_){
-            if(recoAntiKt10LRJSubleadingEtValuesSignal->size() > 0 && jFexSRJEtaValuesSignal->size() >= 6){
+            if(recoAntiKt10LRJSubleadingEtValuesSignal->size() > 0 && jFexSRJEtaValuesSignal->size() >= 6
+               && !gFexLRJLeadingEtaValuesSignal->empty() && !gFexLRJSubleadingEtaValuesSignal->empty()){
                 displayEv1Sig_ = true;
                 jFexSeedPositionsSigEv1.push_back(std::make_pair(jFexSRJEtaValuesSignal->at(0), jFexSRJPhiValuesSignal->at(0)));
                 jFexSeedPositionsSigEv1.push_back(std::make_pair(jFexSRJEtaValuesSignal->at(1), jFexSRJPhiValuesSignal->at(1)));
@@ -9620,7 +10344,8 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             }
         }
         if(i == evDisplay2Sig_){
-            if(recoAntiKt10LRJSubleadingEtValuesSignal->size() > 0 && jFexSRJEtaValuesSignal->size() >= 6){
+            if(recoAntiKt10LRJSubleadingEtValuesSignal->size() > 0 && jFexSRJEtaValuesSignal->size() >= 6
+               && !gFexLRJLeadingEtaValuesSignal->empty() && !gFexLRJSubleadingEtaValuesSignal->empty()){
                 displayEv2Sig_ = true;
                 jFexSeedPositionsSigEv2.push_back(std::make_pair(jFexSRJEtaValuesSignal->at(0), jFexSRJPhiValuesSignal->at(0)));
                 jFexSeedPositionsSigEv2.push_back(std::make_pair(jFexSRJEtaValuesSignal->at(1), jFexSRJPhiValuesSignal->at(1)));
@@ -9659,7 +10384,8 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         }
 
         if(i == evDisplay3Sig_){
-            if(recoAntiKt10LRJSubleadingEtValuesSignal->size() > 0 && jFexSRJEtaValuesSignal->size() >= 6){
+            if(recoAntiKt10LRJSubleadingEtValuesSignal->size() > 0 && jFexSRJEtaValuesSignal->size() >= 6
+               && !gFexLRJLeadingEtaValuesSignal->empty() && !gFexLRJSubleadingEtaValuesSignal->empty()){
                 displayEv3Sig_ = true;
                 jFexSeedPositionsSigEv3.push_back(std::make_pair(jFexSRJEtaValuesSignal->at(0), jFexSRJPhiValuesSignal->at(0)));
                 jFexSeedPositionsSigEv3.push_back(std::make_pair(jFexSRJEtaValuesSignal->at(1), jFexSRJPhiValuesSignal->at(1)));
@@ -9697,7 +10423,8 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             
         }
         if(i == evDisplay4Sig_){
-            if(recoAntiKt10LRJSubleadingEtValuesSignal->size() > 0 && jFexSRJEtaValuesSignal->size() >= 6){
+            if(recoAntiKt10LRJSubleadingEtValuesSignal->size() > 0 && jFexSRJEtaValuesSignal->size() >= 6
+               && !gFexLRJLeadingEtaValuesSignal->empty() && !gFexLRJSubleadingEtaValuesSignal->empty()){
                 displayEv4Sig_ = true;
                 jFexSeedPositionsSigEv4.push_back(std::make_pair(jFexSRJEtaValuesSignal->at(0), jFexSRJPhiValuesSignal->at(0)));
                 jFexSeedPositionsSigEv4.push_back(std::make_pair(jFexSRJEtaValuesSignal->at(1), jFexSRJPhiValuesSignal->at(1)));
@@ -9917,15 +10644,15 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         subleadingAntiKt10TruthJetsTreeBack->GetEntry(i);
         leadingAntiKt10TruthSoftDropJetsTreeBack->GetEntry(i);
         subleadingAntiKt10TruthSoftDropJetsTreeBack->GetEntry(i);
-        jFexLeadingLRJTreeBack->GetEntry(i);
-        gFexLeadingLRJTreeBack->GetEntry(i);
-        jFexSubleadingLRJTreeBack->GetEntry(i);
-        gFexSubleadingLRJTreeBack->GetEntry(i);
-        jFexLeadingSRJTreeBack->GetEntry(i);
-        jFexSubleadingSRJTreeBack->GetEntry(i);
-        gFexLeadingSRJTreeBack->GetEntry(i);
-        gFexSubleadingSRJTreeBack->GetEntry(i);
-        jFexSRJTreeBack->GetEntry(i);
+        if (jFexLeadingLRJTreeBack) jFexLeadingLRJTreeBack->GetEntry(i);
+        if (gFexLeadingLRJTreeBack) gFexLeadingLRJTreeBack->GetEntry(i);
+        if (jFexSubleadingLRJTreeBack) jFexSubleadingLRJTreeBack->GetEntry(i);
+        if (gFexSubleadingLRJTreeBack) gFexSubleadingLRJTreeBack->GetEntry(i);
+        if (jFexLeadingSRJTreeBack) jFexLeadingSRJTreeBack->GetEntry(i);
+        if (jFexSubleadingSRJTreeBack) jFexSubleadingSRJTreeBack->GetEntry(i);
+        if (gFexLeadingSRJTreeBack) gFexLeadingSRJTreeBack->GetEntry(i);
+        if (gFexSubleadingSRJTreeBack) gFexSubleadingSRJTreeBack->GetEntry(i);
+        if (jFexSRJTreeBack) jFexSRJTreeBack->GetEntry(i);
         //topo422TreeBack->GetEntry(i);  // disabled: no longer written by HERNTupler
         gepBasicClustersTreeBack->GetEntry(i);
         gepCellsTowersTreeBack->GetEntry(i);
@@ -9946,12 +10673,12 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         gFexLeadingLRJSimTreeBack->GetEntry(i);
         gFexSubleadingLRJSimTreeBack->GetEntry(i);
         jFexSRJSimTreeBack->GetEntry(i);
-        jFexSRJTreeBack->GetEntry(i);
+        if (jFexSRJTreeBack) jFexSRJTreeBack->GetEntry(i);
         jFexLeadingSRJSimTreeBack->GetEntry(i);
         gFexSRJSimTreeBack->GetEntry(i);
         gFexLeadingSRJSimTreeBack->GetEntry(i);
-        gFexSRJTreeBack->GetEntry(i);
-        gFexLeadingSRJTreeBack->GetEntry(i);
+        if (gFexSRJTreeBack) gFexSRJTreeBack->GetEntry(i);
+        if (gFexLeadingSRJTreeBack) gFexLeadingSRJTreeBack->GetEntry(i);
         jFexSubleadingSRJSimTreeBack->GetEntry(i);
         gepLeadingWTAConeCellsTowersEtaSKJetsTreeBack->GetEntry(i);
         gepSubleadingWTAConeCellsTowersEtaSKJetsTreeBack->GetEntry(i);
@@ -9966,7 +10693,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         std::vector<double>* const coneJetEtaBack = useSoftKiller ? gepWTAConeCellsTowersSKJetsEtaValuesBack : gepWTAConeCellsTowersJetsEtaValuesBack;
         std::vector<double>* const coneJetPhiBack = useSoftKiller ? gepWTAConeCellsTowersSKJetsPhiValuesBack : gepWTAConeCellsTowersJetsPhiValuesBack;
 
-        double backgroundEventWeight = eventWeightsValuesBack->at(0);
+        double backgroundEventWeight = rescaledBackgroundWeight(eventWeightsValuesBack->at(0), bkgWeightRescale, sampleJZSliceValuesBack);
 
         // JZ0-only fills (no HSTP) — basic distributions for rate comparison
         if (sampleJZSliceValuesBack == 0) {
@@ -10692,14 +11419,14 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         // Fill jetTagger, gFEX, jFEX LRJs E_T by JZ Slice
         back_h_leading_LRJ_Et_arr[sampleJZSliceValuesBack]->Fill(jetTaggerLeadingLRJEtValuesBack->at(0), backgroundEventWeight);
         back_h_subleading_LRJ_Et_arr[sampleJZSliceValuesBack]->Fill(jetTaggerSubleadingLRJEtValuesBack->at(0), backgroundEventWeight);
-        back_h_gFEX_leading_LRJ_Et_arr[sampleJZSliceValuesBack]->Fill(gFexLRJLeadingEtValuesBack->at(0), backgroundEventWeight);
-        back_h_gFEX_subleading_LRJ_Et_arr[sampleJZSliceValuesBack]->Fill(gFexLRJSubleadingEtValuesBack->at(0), backgroundEventWeight);
+        if (!gFexLRJLeadingEtValuesBack->empty()) back_h_gFEX_leading_LRJ_Et_arr[sampleJZSliceValuesBack]->Fill(gFexLRJLeadingEtValuesBack->at(0), backgroundEventWeight);
+        if (!gFexLRJSubleadingEtValuesBack->empty()) back_h_gFEX_subleading_LRJ_Et_arr[sampleJZSliceValuesBack]->Fill(gFexLRJSubleadingEtValuesBack->at(0), backgroundEventWeight);
         if(jFexLRJLeadingEtValuesBack->size() > 0) back_h_jFEX_leading_LRJ_Et_arr[sampleJZSliceValuesBack]->Fill(jFexLRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         if(jFexLRJSubleadingEtValuesBack->size() > 0) back_h_jFEX_subleading_LRJ_Et_arr[sampleJZSliceValuesBack]->Fill(jFexLRJSubleadingEtValuesBack->at(0), backgroundEventWeight);
 
         // Fill jetTagger, gFEX, jFEX SRJs E_T by JZ Slice
-        back_h_gFEX_leading_SRJ_Et_arr[sampleJZSliceValuesBack]->Fill(gFexSRJLeadingEtValuesBack->at(0), backgroundEventWeight);
-        back_h_gFEX_subleading_SRJ_Et_arr[sampleJZSliceValuesBack]->Fill(gFexSRJSubleadingEtValuesBack->at(0), backgroundEventWeight);
+        if (!gFexSRJLeadingEtValuesBack->empty()) back_h_gFEX_leading_SRJ_Et_arr[sampleJZSliceValuesBack]->Fill(gFexSRJLeadingEtValuesBack->at(0), backgroundEventWeight);
+        if (!gFexSRJSubleadingEtValuesBack->empty()) back_h_gFEX_subleading_SRJ_Et_arr[sampleJZSliceValuesBack]->Fill(gFexSRJSubleadingEtValuesBack->at(0), backgroundEventWeight);
         if(jFexSRJLeadingEtValuesBack->size() > 0) back_h_jFEX_leading_SRJ_Et_arr[sampleJZSliceValuesBack]->Fill(jFexSRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         if(jFexSRJSubleadingEtValuesBack->size() > 0) back_h_jFEX_subleading_SRJ_Et_arr[sampleJZSliceValuesBack]->Fill(jFexSRJSubleadingEtValuesBack->at(0), backgroundEventWeight);
 
@@ -11066,17 +11793,17 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         const double gFexSimLeadEtDiagBack  = hasGFexSimLeadDiagBack ? gFexLRJSimLeadingEtValuesBack->at(0) : 0.0;
         if (hasGFexSimLeadDiagBack)
             back_h_leading_LRJ_gFexLRJ_deltaEt->Fill(gFexSimLeadEtDiagBack - jetTaggerLeadingLRJEtValuesBack->at(0), backgroundEventWeight);
-        back_h_leading_offlineLRJ_gFexLRJ_deltaEt->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0) - gFexLRJLeadingEtValuesBack->at(0), backgroundEventWeight);
+        if (!gFexLRJLeadingEtValuesBack->empty()) back_h_leading_offlineLRJ_gFexLRJ_deltaEt->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0) - gFexLRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         if (hasGFexSimLeadDiagBack)
             back_h_leading_offlineLRJ_gFexLRJ_deltaEt_resim->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0) - gFexSimLeadEtDiagBack, backgroundEventWeight);
-        back_h_leading_offlineLRJ_jFexLRJ_deltaEt->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0) - jFexLRJLeadingEtValuesBack->at(0), backgroundEventWeight);
+        if (!jFexLRJLeadingEtValuesBack->empty()) back_h_leading_offlineLRJ_jFexLRJ_deltaEt->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0) - jFexLRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         back_h_leading_LRJ_offlineLRJ_deltaEt->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0) - jetTaggerLeadingLRJEtValuesBack->at(0), backgroundEventWeight);
         // Fill "resolution"
         if (hasGFexSimLeadDiagBack && gFexSimLeadEtDiagBack > 0.0)
             back_h_leading_LRJ_gFexLRJ_Et_resolution->Fill(((gFexSimLeadEtDiagBack - jetTaggerLeadingLRJEtValuesBack->at(0))/ gFexSimLeadEtDiagBack), backgroundEventWeight);
         if (hasGFexSimLeadDiagBack)
             back_h_leading_offlineLRJ_gFexLRJ_Et_resolution->Fill((recoAntiKt10LRJLeadingEtValuesBack->at(0) - gFexSimLeadEtDiagBack)/recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
-        back_h_leading_offlineLRJ_jFexLRJ_Et_resolution->Fill((recoAntiKt10LRJLeadingEtValuesBack->at(0) - jFexLRJLeadingEtValuesBack->at(0))/recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
+        if (!jFexLRJLeadingEtValuesBack->empty()) back_h_leading_offlineLRJ_jFexLRJ_Et_resolution->Fill((recoAntiKt10LRJLeadingEtValuesBack->at(0) - jFexLRJLeadingEtValuesBack->at(0))/recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         back_h_leading_LRJ_offlineLRJ_Et_resolution->Fill(((recoAntiKt10LRJLeadingEtValuesBack->at(0) - jetTaggerLeadingLRJEtValuesBack->at(0))/ recoAntiKt10LRJLeadingEtValuesBack->at(0)), backgroundEventWeight);
 
         if (gFexLRJSimLeadingEtaValuesBack->size() > 0)
@@ -11136,93 +11863,93 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         }
         //std::cout << "test 7" << "\n";
         // Fill background jFEX trigger efficiencies (1 jet) 
-        if(jFexLRJLeadingEtValuesBack->at(0) >= 50.0){
+        if(!jFexLRJLeadingEtValuesBack->empty() && jFexLRJLeadingEtValuesBack->at(0) >= 50.0){
             back_h_offlineLRJ_Et_num50_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom50_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
-        if(jFexLRJLeadingEtValuesBack->at(0) >= 100.0){
+        if(!jFexLRJLeadingEtValuesBack->empty() && jFexLRJLeadingEtValuesBack->at(0) >= 100.0){
             back_h_offlineLRJ_Et_num100_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom100_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
-        if(jFexLRJLeadingEtValuesBack->at(0) >= 150.0){
+        if(!jFexLRJLeadingEtValuesBack->empty() && jFexLRJLeadingEtValuesBack->at(0) >= 150.0){
             back_h_offlineLRJ_Et_num150_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom150_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
-        if(jFexLRJLeadingEtValuesBack->at(0) >= 200.0){
+        if(!jFexLRJLeadingEtValuesBack->empty() && jFexLRJLeadingEtValuesBack->at(0) >= 200.0){
             back_h_offlineLRJ_Et_num200_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom200_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
-        if(jFexLRJLeadingEtValuesBack->at(0) >= 250.0){
+        if(!jFexLRJLeadingEtValuesBack->empty() && jFexLRJLeadingEtValuesBack->at(0) >= 250.0){
             back_h_offlineLRJ_Et_num250_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom250_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
-        if(jFexLRJLeadingEtValuesBack->at(0) >= 300.0){
+        if(!jFexLRJLeadingEtValuesBack->empty() && jFexLRJLeadingEtValuesBack->at(0) >= 300.0){
             back_h_offlineLRJ_Et_num300_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom300_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
-        if(jFexLRJLeadingEtValuesBack->at(0) >= 350.0){
+        if(!jFexLRJLeadingEtValuesBack->empty() && jFexLRJLeadingEtValuesBack->at(0) >= 350.0){
             back_h_offlineLRJ_Et_num350_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom350_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
-        if(jFexLRJLeadingEtValuesBack->at(0) >= 400.0){
+        if(!jFexLRJLeadingEtValuesBack->empty() && jFexLRJLeadingEtValuesBack->at(0) >= 400.0){
             back_h_offlineLRJ_Et_num400_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom400_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
-        if(jFexLRJLeadingEtValuesBack->at(0) >= 450.0){
+        if(!jFexLRJLeadingEtValuesBack->empty() && jFexLRJLeadingEtValuesBack->at(0) >= 450.0){
             back_h_offlineLRJ_Et_num450_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom450_jFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
         // Fill background gFex trigger efficiencies
-        if(gFexLRJLeadingEtValuesBack->at(0) >= 50.0){
+        if(!gFexLRJLeadingEtValuesBack->empty() && gFexLRJLeadingEtValuesBack->at(0) >= 50.0){
             back_h_offlineLRJ_Et_num50_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom50_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
-        if(gFexLRJLeadingEtValuesBack->at(0) >= 100.0){
+        if(!gFexLRJLeadingEtValuesBack->empty() && gFexLRJLeadingEtValuesBack->at(0) >= 100.0){
             back_h_offlineLRJ_Et_num100_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom100_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
-        if(gFexLRJLeadingEtValuesBack->at(0) >= 150.0){
+        if(!gFexLRJLeadingEtValuesBack->empty() && gFexLRJLeadingEtValuesBack->at(0) >= 150.0){
             back_h_offlineLRJ_Et_num150_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom150_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
-        if(gFexLRJLeadingEtValuesBack->at(0) >= 200.0){
+        if(!gFexLRJLeadingEtValuesBack->empty() && gFexLRJLeadingEtValuesBack->at(0) >= 200.0){
             back_h_offlineLRJ_Et_num200_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom200_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
-        if(gFexLRJLeadingEtValuesBack->at(0) >= 250.0){
+        if(!gFexLRJLeadingEtValuesBack->empty() && gFexLRJLeadingEtValuesBack->at(0) >= 250.0){
             back_h_offlineLRJ_Et_num250_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom250_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
-        if(gFexLRJLeadingEtValuesBack->at(0) >= 300.0){
+        if(!gFexLRJLeadingEtValuesBack->empty() && gFexLRJLeadingEtValuesBack->at(0) >= 300.0){
             back_h_offlineLRJ_Et_num300_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom300_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
-        if(gFexLRJLeadingEtValuesBack->at(0) >= 350.0){
+        if(!gFexLRJLeadingEtValuesBack->empty() && gFexLRJLeadingEtValuesBack->at(0) >= 350.0){
             back_h_offlineLRJ_Et_num350_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom350_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
-        if(gFexLRJLeadingEtValuesBack->at(0) >= 400.0){
+        if(!gFexLRJLeadingEtValuesBack->empty() && gFexLRJLeadingEtValuesBack->at(0) >= 400.0){
             back_h_offlineLRJ_Et_num400_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom400_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
 
-        if(gFexLRJLeadingEtValuesBack->at(0) >= 450.0){
+        if(!gFexLRJLeadingEtValuesBack->empty() && gFexLRJLeadingEtValuesBack->at(0) >= 450.0){
             back_h_offlineLRJ_Et_num450_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
         }
         back_h_offlineLRJ_Et_denom450_gFexLRJ->Fill(recoAntiKt10LRJLeadingEtValuesBack->at(0), backgroundEventWeight);
@@ -11532,6 +12259,22 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             cacheT.Branch("weight",              &cW);
             cacheT.Branch("offlineLeadEt",       &cOffEt);
             cacheT.Branch("offlineLeadMass",     &cOffMass);
+            // Inputs to the plot-stage fixed-rate unique / shared rates: tagger LRJ E_T and uncalibrated cone jets
+            Double_t cLeadLRJ = 0.0, cSublLRJ = 0.0;
+            Double_t cFrConeEt[n_fixed_rate_cone_variants_][4] = {}, cFrConeHT[n_fixed_rate_cone_variants_] = {};
+            Double_t cGFexLRJ = 0.0;
+            cacheT.Branch("leadLRJEt", &cLeadLRJ);
+            cacheT.Branch("sublLRJEt", &cSublLRJ);
+            cacheT.Branch("gFexSimLeadLRJEt", &cGFexLRJ);
+            for (int v = 0; v < n_fixed_rate_cone_variants_; ++v) {
+                const char* vn = fixed_rate_cone_variant_names_[v];
+                cacheT.Branch(TString::Format("coneUncalib%sEt", vn).Data(), cFrConeEt[v], TString::Format("coneUncalib%sEt[4]/D", vn).Data());
+                cacheT.Branch(TString::Format("coneUncalib%sHT%.0f", vn, ht_uncalib_jet_min_et_).Data(), &cFrConeHT[v]);
+            }
+            // HLT LRJ study (index HltLRJVar), only when the background ntuples carry HLT LRJs
+            Double_t cHlt[kNHltLRJVars] = {};
+            if (hltLRJTreeBack)
+                for (int v = 0; v < kNHltLRJVars; ++v) cacheT.Branch(hltLRJCacheBranch(v).Data(), &cHlt[v]);
             for (Long64_t e = lrjB2First; e < lrjB2End; ++e) {
                 cIdx      = e;
                 cNLead    = nSubjetsLeadingLRJBack[e];
@@ -11543,6 +12286,14 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
                 cW        = back_weight_perEvt[e];
                 cOffEt    = back_offlineLeadEt_perEvt[e];
                 cOffMass  = back_offlineLeadMass_perEvt[e];
+                cLeadLRJ  = back_leadLRJEt_perEvt[e];
+                cSublLRJ  = back_sublLRJEt_perEvt[e];
+                cGFexLRJ  = back_gFexSimLeadEt_perEvt[e];
+                for (int v = 0; v < n_fixed_rate_cone_variants_; ++v) {
+                    for (int k = 0; k < 4; ++k) cFrConeEt[v][k] = back_coneUncalibEt_perEvt[v][e][k];
+                    cFrConeHT[v] = back_coneUncalibHT_perEvt[v][e];
+                }
+                for (int v = 0; v < kNHltLRJVars; ++v) cHlt[v] = back_hltLRJ_perEvt[v][e];
                 cacheT.Fill();
             }
             cacheF.Write();
@@ -11554,6 +12305,11 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         // process exits right after the loop.
         continue;
     }
+    // Fixed-rate unique / shared rate inputs: filled by the loops in mono, read from the cache in the plot stage
+    // (absent from state computed before they were added)
+    bool fixedRateCacheOk = gLRJState.stage != LRJStage::kPlot;
+    bool fixedRateGFexCacheOk = gLRJState.stage != LRJStage::kPlot;   // gFEX leading LRJ E_T, added later: optional
+    bool hltCacheOk = gLRJState.stage != LRJStage::kPlot;             // HLT LRJ study inputs, added later: optional
     if (gLRJState.stage == LRJStage::kPlot) {
         // Refill the three background per-event arrays from the merged cache tree.
         TTree* cacheT = (TTree*)gLRJState.stateFile->Get("lrjBackEventCache");
@@ -11575,6 +12331,34 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         cacheT->SetBranchAddress("weight",              &cW);
         cacheT->SetBranchAddress("offlineLeadEt",       &cOffEt);
         cacheT->SetBranchAddress("offlineLeadMass",     &cOffMass);
+        Double_t cLeadLRJ = 0.0, cSublLRJ = 0.0;
+        Double_t cFrConeEt[n_fixed_rate_cone_variants_][4] = {}, cFrConeHT[n_fixed_rate_cone_variants_] = {};
+        // The H_T branch name carries ht_uncalib_jet_min_et_, so a cache made with another value is caught here
+        fixedRateCacheOk = cacheT->GetBranch("leadLRJEt") &&
+            cacheT->GetBranch(TString::Format("coneUncalib%sHT%.0f", fixed_rate_cone_variant_names_[0], ht_uncalib_jet_min_et_).Data());
+        Double_t cGFexLRJ = 0.0;
+        fixedRateGFexCacheOk = fixedRateCacheOk && cacheT->GetBranch("gFexSimLeadLRJEt");
+        if (fixedRateGFexCacheOk) cacheT->SetBranchAddress("gFexSimLeadLRJEt", &cGFexLRJ);
+        else if (fixedRateCacheOk)
+            std::cout << "[state] event cache has no gFEX leading LRJ E_T; the gFEX fixed-rate selection is skipped (re-run the compute stage for it)\n";
+        if (fixedRateCacheOk) {
+            cacheT->SetBranchAddress("leadLRJEt", &cLeadLRJ);
+            cacheT->SetBranchAddress("sublLRJEt", &cSublLRJ);
+            for (int v = 0; v < n_fixed_rate_cone_variants_; ++v) {
+                const char* vn = fixed_rate_cone_variant_names_[v];
+                cacheT->SetBranchAddress(TString::Format("coneUncalib%sEt", vn).Data(), cFrConeEt[v]);
+                cacheT->SetBranchAddress(TString::Format("coneUncalib%sHT%.0f", vn, ht_uncalib_jet_min_et_).Data(), &cFrConeHT[v]);
+            }
+        } else {
+            std::cout << "[state] event cache has no fixed-rate unique-rate inputs; re-run the compute stage for those rates\n";
+        }
+        // HLT LRJ study inputs; the mass-cut branch names carry hlt_lrj_mass_min_gev_
+        Double_t cHlt[kNHltLRJVars] = {};
+        hltCacheOk = true;
+        for (int v = 0; v < kNHltLRJVars; ++v) hltCacheOk = hltCacheOk && cacheT->GetBranch(hltLRJCacheBranch(v).Data());
+        if (hltCacheOk) for (int v = 0; v < kNHltLRJVars; ++v) cacheT->SetBranchAddress(hltLRJCacheBranch(v).Data(), &cHlt[v]);
+        else std::cout << "[state] event cache has no HLT LRJ inputs (or another HLT mass cut); the HLT LRJ study is skipped"
+                          " (re-run the compute stage for it)\n";
         const Long64_t nRows = cacheT->GetEntries();
         Long64_t nOutOfRange = 0, nUnique = 0;
         for (Long64_t r = 0; r < nRows; ++r) {
@@ -11583,6 +12367,17 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             nSubjetsLeadingLRJBack[cIdx]        = cNLead;
             nSubjetsSubleadingLRJBack[cIdx]     = cNSubl;
             back_lead_constituent_mass_vec[cIdx] = cLeadCM;
+            if (fixedRateCacheOk) {
+                back_weight_perEvt[cIdx]    = cW;
+                back_leadLRJEt_perEvt[cIdx] = cLeadLRJ;
+                back_sublLRJEt_perEvt[cIdx] = cSublLRJ;
+                if (fixedRateGFexCacheOk) back_gFexSimLeadEt_perEvt[cIdx] = cGFexLRJ;
+                for (int v = 0; v < n_fixed_rate_cone_variants_; ++v) {
+                    for (int k = 0; k < 4; ++k) back_coneUncalibEt_perEvt[v][cIdx][k] = cFrConeEt[v][k];
+                    back_coneUncalibHT_perEvt[v][cIdx] = cFrConeHT[v];
+                }
+            }
+            if (hltCacheOk) for (int v = 0; v < kNHltLRJVars; ++v) back_hltLRJ_perEvt[v][cIdx] = cHlt[v];
             // The "unique" selection, deferred out of background loop 2 because its cut
             // needs these FULL-sample cone thresholds (derived above in this stage).
             if (cOffEt >= 0.0 &&
@@ -12768,7 +13563,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             leg_tOn->AddEntry(eff_ET_only, Form("E_{T} > %.0f GeV only",       thr_ET_only), "lp");
             leg_tOn->AddEntry(eff_ET_mass, Form("E_{T} > %.0f GeV + m > %.0f GeV", thr_ET_mass, thr_mass_min), "lp");
             leg_tOn->Draw();
-            c_turnOn_mass.cd(); DrawATLASLabel(); c_turnOn_mass.SaveAs(rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_Et_plus_ConstituentMass_overlay.pdf");
+            SaveTurnOnCanvasWithRatio(&c_turnOn_mass, rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_Et_plus_ConstituentMass_overlay.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
         }
         eff_ET_mass_10kHz_vec.push_back(eff_ET_mass_10kHz);
         thr_ET_mass_10kHz_vec.push_back(thr_ET_mass_10kHz_p);
@@ -12776,6 +13571,68 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         thr_ET_mass_40kHz_vec.push_back(thr_ET_mass_40kHz_p);
         thr_mass_min_40kHz_vec.push_back(thr_mass_min_40kHz_p);
         nInputObjects_vec.push_back(nInputObjectsAlgorithmConfiguration);
+
+        // Per-event signal inputs of the plateau search (run inside the scan below) and of its comparison plots: subjet
+        // category as in the category fills, the tagger E_T that category cuts on, offline (active reference) leading /
+        // subleading LRJ E_T (-1 = absent), tagger and gFEX (resim) leading / subleading E_T (missing jet = 0)
+        std::vector<int> plCat;
+        std::vector<double> plCutEt, plOffEt[2], plTagLead, plTagSubl, plGFexLead, plGFexSubl;
+        std::vector<unsigned int> plNLead, plNSubl;
+        // 100%-efficiency inputs: offline SoftDrop leading / subleading LRJ E_T (-1 = absent) and whether both SoftDrop
+        // masses pass boosted_mass_min_gev_; SoftDrop trees as in the boosted block
+        TTree* plSDLeadTree = useSoftDropOfflineLRJ ? leadingRecoAntiKt10UFOCSSKJetsSignal    : leadingRecoAntiKt10UFOCSSKSoftDropJetsSignal;
+        TTree* plSDSublTree = useSoftDropOfflineLRJ ? subleadingRecoAntiKt10UFOCSSKJetsSignal : subleadingRecoAntiKt10UFOCSSKSoftDropJetsSignal;
+        const bool plHasSD = plSDLeadTree && plSDSublTree;
+        std::vector<double> plSDEt[2];
+        std::vector<char> plSDSel;
+        {
+            const size_t nEv = (kMaxEventsPerSlice >= 0)
+                ? std::min<size_t>(num_processed_events_signal, (size_t)kMaxEventsPerSlice) : (size_t)num_processed_events_signal;
+            for (unsigned int iEvt = 0; iEvt < nEv; ++iEvt) {
+                jetTaggerLeadingLRJsSignal->GetEntry(iEvt);
+                jetTaggerSubleadingLRJsSignal->GetEntry(iEvt);
+                leadingRecoAntiKt10UFOCSSKJetsSignal->GetEntry(iEvt);
+                subleadingRecoAntiKt10UFOCSSKJetsSignal->GetEntry(iEvt);
+                gFexLeadingLRJSimTreeSignal->GetEntry(iEvt);
+                gFexSubleadingLRJSimTreeSignal->GetEntry(iEvt);
+                const double tl = jetTaggerLeadingLRJEtValuesSignal->size()    > 0 ? jetTaggerLeadingLRJEtValuesSignal->at(0)    : 0.0;
+                const double ts = jetTaggerSubleadingLRJEtValuesSignal->size() > 0 ? jetTaggerSubleadingLRJEtValuesSignal->at(0) : 0.0;
+                const unsigned int nl = nSubjetsLeadingLRJSignal[iEvt], ns = nSubjetsSubleadingLRJSignal[iEvt];
+                int c;
+                if (nl == 1 && ns == 1)      c = 0;   // leading E_T
+                else if (nl <= 1 && ns <= 1) c = 1;   // subleading E_T (disabled in the scan)
+                else if (ns <= 1)            c = 2;   // >= 2 lead. subjets: leading E_T
+                else if (nl <= 1)            c = 3;   // >= 2 subl. subjets: subleading E_T
+                else                         c = 4;   // both >= 2: subleading E_T
+                plCat.push_back(c);
+                plCutEt.push_back((c == 0 || c == 2) ? tl : ts);
+                plOffEt[0].push_back(recoAntiKt10LRJLeadingEtValuesSignal->size()    > 0 ? recoAntiKt10LRJLeadingEtValuesSignal->at(0)    : -1.0);
+                plOffEt[1].push_back(recoAntiKt10LRJSubleadingEtValuesSignal->size() > 0 ? recoAntiKt10LRJSubleadingEtValuesSignal->at(0) : -1.0);
+                plTagLead.push_back(tl);
+                plTagSubl.push_back(ts);
+                plGFexLead.push_back(gFexLRJSimLeadingEtValuesSignal->size()    > 0 ? gFexLRJSimLeadingEtValuesSignal->at(0)    : 0.0);
+                plGFexSubl.push_back(gFexLRJSimSubleadingEtValuesSignal->size() > 0 ? gFexLRJSimSubleadingEtValuesSignal->at(0) : 0.0);
+                plNLead.push_back(nl);
+                plNSubl.push_back(ns);
+                if (plHasSD) {
+                    plSDLeadTree->GetEntry(iEvt);
+                    plSDSublTree->GetEntry(iEvt);
+                    const bool two = !offlineSDLeadingEtValuesSignal->empty() && !offlineSDSubleadingEtValuesSignal->empty()
+                        && !offlineSDLeadingMassValuesSignal->empty() && !offlineSDSubleadingMassValuesSignal->empty();
+                    plSDSel.push_back(two && offlineSDLeadingMassValuesSignal->at(0)    > boosted_mass_min_gev_
+                                          && offlineSDSubleadingMassValuesSignal->at(0) > boosted_mass_min_gev_);
+                    plSDEt[0].push_back(two ? offlineSDLeadingEtValuesSignal->at(0)    : -1.0);
+                    plSDEt[1].push_back(two ? offlineSDSubleadingEtValuesSignal->at(0) : -1.0);
+                }
+            }
+        }
+        const RateEffOut* plOuts[5] = { &out_0subjetEtScan_LeadingEt, &out_0subjetEtScan_SubleadingEt, &out_EtScan_A_leadGe2_subleadLt2,
+                                        &out_EtScan_B_subleadGe2_leadLt2, &out_EtScan_C_leadGe2_subleadGe2 };
+        const PlateauScanInput plateauIn = BuildPlateauScanInput(plCat, plCutEt, plOffEt, plOuts,
+                                                                 subjet_plateau_eff_min_, subjet_plateau_min_bin_events_);
+        FullEffScanInput fullEffIn;
+        if (plHasSD) fullEffIn = BuildFullEffScanInput(plCat, plCutEt, plSDEt, plSDSel, plOuts);
+        else std::cerr << "[fullEff] no SoftDrop UFOCSSK LRJ trees in the signal file; skipping the 100%-efficiency plots\n";
 
         // ======= 40 kHz versions: subjet-based, ET-only, ET+mass =======
         auto global5 = MakeCombinedRateVsEff_AllFive_EtOnly(
@@ -12790,7 +13647,9 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             sig_h_leading_LRJ_Et_WithGrEq2ConeSubjet_Sublead,
             sig_h_subleading_LRJ_Et_WithGrEq2ConeSubjet_Lead_Sublead,
             1.0e5,  // draw/scan up to 100 kHz (subjet-based E_T cut input)
-            {1.0e4, 3.5e4, 4.0e4}  // rate targets: [0]=10 kHz, [1]=35 kHz, [2]=40 kHz
+            {1.0e4, 3.5e4, 4.0e4},  // rate targets: [0]=10 kHz, [1]=35 kHz, [2]=40 kHz
+            &plateauIn,             // plateau-optimized points too: bestPlateauPoints[0 lead. / 1 subl. offline LRJ E_T]
+            plHasSD ? &fullEffIn : nullptr   // lowest 100%-efficiency E_T vs rate: fullEffFrontier[0 lead. / 1 subl.]
         );
         std::cout << "Best combined point with total rate <= 40 kHz:\n" <<
             " Global eff = " << global5.bestPoints[2].bestEff << "\n" <<
@@ -12806,6 +13665,24 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
                 << ": eff_cat = " << global5.bestPoints[2].bestEff_cat[c] <<
                 ", eff_tot = " << global5.bestPoints[2].bestEff_tot[c] <<
                 ", rate = " << global5.bestPoints[2].bestRate_cat[c] << " Hz\n";
+        }
+        {
+            // Plateau-optimized points @ 40 kHz next to the max-efficiency one; plateau = offline E_T from which eff. >= floor
+            auto plPrint = [&](const char* name, const BestPoint5_EtOnly& bp) {
+                const TString pl0 = bp.plateauEt[0] >= 0.0 ? TString::Format("%.0f", bp.plateauEt[0]) : TString("none");
+                const TString pl1 = bp.plateauEt[1] >= 0.0 ? TString::Format("%.0f", bp.plateauEt[1]) : TString("none");
+                printf("  %-28s cuts %5.1f/%5.1f/%5.1f/%5.1f GeV (cat 0/2/3/4)  eff %.4f  rate %6.2f kHz  plateau lead. %s, subl. %s GeV\n",
+                       name, bp.bestEtCut[0], bp.bestEtCut[2], bp.bestEtCut[3], bp.bestEtCut[4], bp.bestEff, bp.bestRate / 1e3,
+                       pl0.Data(), pl1.Data());
+            };
+            printf("Subjet-based @ 40 kHz, %.0f GeV scan bins; plateau: offline LRJ E_T from which eff. >= %.2f (merged bins >= %.0f events)\n",
+                   500.0 / subjet_scan_nbins_, subjet_plateau_eff_min_, subjet_plateau_min_bin_events_);
+            plPrint("max. integrated eff.", global5.bestPoints[2]);
+            const char* plName[2] = { "lead. LRJ E_T plateau opt.", "subl. LRJ E_T plateau opt." };
+            for (int m = 0; m < 2; ++m) {
+                if (global5.bestPlateauPoints[m].size() > 2 && global5.bestPlateauPoints[m][2].bestRate > 0.0) plPrint(plName[m], global5.bestPlateauPoints[m][2]);
+                else printf("  %-28s none: no cuts reach eff. %.2f at <= 40 kHz\n", plName[m], subjet_plateau_eff_min_);
+            }
         }
 
         {
@@ -13028,6 +13905,1685 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             sig_eff_offlineLRJ_SubjetBased_40kHz = (TH1F*)h_num_sub_40->Clone("eff_subjet_40kHz");
             sig_eff_offlineLRJ_SubjetBased_40kHz->Divide(h_num_sub_40, h_den_40, 1.0, 1.0, "B");
         }
+        // ======= Fixed-rate selections: uncalibrated cone-jet triggers vs the LRJ triggers =======
+        // Seven selections: single jet @ 25 kHz, 4th jet @ 100 kHz, H_T @ 50 kHz, asymmetric 3-jet (uncalibrated cone jets,
+        // per variant), the jet tagger lead LRJ E_T and subjet-based selections and the gFEX (resim) leading LRJ E_T, all
+        // @ 40 kHz. Three menus, each the four small-R selections plus one LRJ selection (fixed_rate_menu_lrj_sel_). Cut sets:
+        //   0      independent: each cut at its own target rate (asymmetric: optimized at <= asym_3jet_max_rate_hz_)
+        //   1 + m  unique-rate shares of menu m: each selection's unique rate within the menu equals its target
+        //          (SolveUniqueRateShares)
+        // Per cut set: rate vs efficiency, turn-ons vs truth leading jet, truth 4th jet, truth H_T and offline leading LRJ
+        // E_T, and the LRJ selection split against the small-R selections (shared / unique / menu-only / neither). Per menu:
+        // turn-ons of each selection and of the whole menu, independent vs shares. Efficiencies count all signal events;
+        // background rates come from the per-event cache.
+        if (fixedRateStateOk && !fixedRateCacheOk)
+            std::cerr << "[fixedRate] the per-event background cache lacks the fixed-rate inputs (or used another H_T jet"
+                      << " threshold); re-run the compute stage. Skipping the fixed-rate plots for this pair\n";
+        if (fixedRateStateOk && fixedRateCacheOk) {
+            const int nV = n_fixed_rate_cone_variants_, nT = n_fixed_rate_trigs_, nM = n_fixed_rate_menus_, nCS = 1 + n_fixed_rate_menus_;
+            const double trigTargetHz[n_fixed_rate_trigs_] = { 25e3, 100e3, 50e3, asym_3jet_max_rate_hz_, 40e3, 40e3, 40e3 };
+            const char* trigTag[n_fixed_rate_trigs_]  = { "singleJet", "fourthJet", "HT", "asym3Jet", "leadLRJEt", "subjetBased", "gFexLRJ" };
+            const char* trigName[n_fixed_rate_trigs_] = { "Single jet", "4th jet", "H_{T}", "Asym. 3-jet", "Lead. LRJ", "Subjet-based LRJ", "gFEX LRJ" };
+            // gFEX needs its leading LRJ E_T in the background cache; without it the selection and its menu are skipped
+            const bool gfexOn = fixedRateGFexCacheOk;
+            auto selOn  = [&](int i) { return i != 6 || gfexOn; };
+            auto menuOn = [&](int m) { return selOn(fixed_rate_menu_lrj_sel_[m]); };
+            const unsigned smallRMask = 0x0F;   // single jet | 4th jet | H_T | asymmetric: what the LRJ selection is split against
+            const BestPoint5_EtOnly& subj40 = global5.bestPoints[2];
+            const size_t nSigEvt = (kMaxEventsPerSlice >= 0)
+                ? std::min<size_t>(num_processed_events_signal, (size_t)kMaxEventsPerSlice) : (size_t)num_processed_events_signal;
+
+            // Independent cuts: single jet, 4th jet and H_T at their target rates, asymmetric optimized, LRJ ones as above
+            RateEffOut frOutLead[n_fixed_rate_cone_variants_], frOut4th[n_fixed_rate_cone_variants_], frOutHT[n_fixed_rate_cone_variants_];
+            FixedRateCuts cutSet[1 + n_fixed_rate_menus_][n_fixed_rate_cone_variants_];
+            FixedRateOverlapResult overlap[n_fixed_rate_menus_][n_fixed_rate_cone_variants_];
+            for (int v = 0; v < nV; ++v) {
+                frOutLead[v] = MakeRateVsEff(sig_h_leading_WtaConeUncalib_Et[v], back_h_leading_WtaConeUncalib_Et[v]);
+                frOut4th[v]  = MakeRateVsEff(sig_h_4th_leading_WtaConeUncalib_Et[v], back_h_4th_leading_WtaConeUncalib_Et[v]);
+                frOutHT[v]   = MakeRateVsEff(sig_h_HT_WtaConeUncalib[v], back_h_HT_WtaConeUncalib[v]);
+                FixedRateCuts& c = cutSet[0][v];
+                c.thrLead = FindThrForRate(frOutLead[v].hRate_vsThr, trigTargetHz[0]);
+                c.thr4th  = FindThrForRate(frOut4th[v].hRate_vsThr,  trigTargetHz[1]);
+                c.thrHT   = FindThrForRate(frOutHT[v].hRate_vsThr,   trigTargetHz[2]);
+                if (fixedRateConeAvailable[v]) {
+                    const Asym3JetOpt opt = OptimizeAsym3Jet(sig_coneUncalibEt_perEvt[v], nSigEvt, back_coneUncalibEt_perEvt[v],
+                                                             back_weight_perEvt, asym_3jet_max_rate_hz_);
+                    c.asymOn = opt.found;
+                    for (int k = 0; k < 3; ++k) c.asym[k] = opt.thr[k];
+                }
+                c.thrLRJ = thr_ET_only_40kHz_p;
+                c.subjOn = subj40.bestEff > 0.0 || subj40.bestRate > 0.0;   // no scan point: off, not all-pass zero cuts
+                c.thrGFex = gfexOn ? gFEX_Sim_40kHz_Threshold_Leading : -1.0;
+                for (int k = 0; k < 5; ++k) c.subj[k] = subj40.bestEtCut[k];
+                for (int m = 0; m < nM; ++m) cutSet[1 + m][v] = c;
+            }
+
+            // Background, per variant: each menu's unique-rate shares, then the rates [Hz]. Individual rates per cut set;
+            // menu quantities (unique rates, any-in-menu, LRJ split) per menu for [0] independent and [1] shares cuts
+            double rIndiv[1 + n_fixed_rate_menus_][n_fixed_rate_cone_variants_][n_fixed_rate_trigs_] = {};
+            double rUniq[n_fixed_rate_menus_][2][n_fixed_rate_cone_variants_][n_fixed_rate_trigs_] = {};
+            double rOR[n_fixed_rate_menus_][2][n_fixed_rate_cone_variants_] = {};
+            double rPart[n_fixed_rate_menus_][2][n_fixed_rate_cone_variants_][3] = {};   // shared, unique, menu-only
+            double rAsymPU140[n_fixed_rate_cone_variants_] = {};
+            // Overlap matrices: rate of events accepted by both i and j within the menu (diagonal: by i)
+            double rPair[n_fixed_rate_menus_][2][n_fixed_rate_cone_variants_][n_fixed_rate_trigs_][n_fixed_rate_trigs_] = {};
+            for (int v = 0; v < nV; ++v) {
+                if (!fixedRateConeAvailable[v]) continue;
+                std::vector<FixedRateEvent> bkgEv(back_weight_perEvt.size());
+                for (size_t e = 0; e < bkgEv.size(); ++e) {
+                    FixedRateEvent& x = bkgEv[e];
+                    x.et    = back_coneUncalibEt_perEvt[v][e];
+                    x.ht    = back_coneUncalibHT_perEvt[v][e];
+                    x.lead  = back_leadLRJEt_perEvt[e];
+                    x.subl  = back_sublLRJEt_perEvt[e];
+                    x.nLead = nSubjetsLeadingLRJBack[e];
+                    x.nSubl = nSubjetsSubleadingLRJBack[e];
+                    x.gfex  = back_gFexSimLeadEt_perEvt[e];
+                }
+                for (int m = 0; m < nM; ++m) {
+                    if (!menuOn(m)) continue;
+                    std::cout << "[fixedRate] " << fixed_rate_cone_variant_names_[v] << ", " << fixed_rate_menu_name_[m]
+                              << ": solving the unique-rate shares\n" << std::flush;
+                    overlap[m][v] = SolveUniqueRateShares(cutSet[0][v], trigTargetHz, fixedRateMenuMask(m), bkgEv, back_weight_perEvt);
+                    cutSet[1 + m][v] = overlap[m][v].cuts;
+                }
+                for (size_t e = 0; e < bkgEv.size(); ++e) {
+                    const double w = back_weight_perEvt[e];
+                    if (w == 0.0) continue;
+                    if (passAsym3Jet(bkgEv[e].et[0], bkgEv[e].et[1], bkgEv[e].et[2], asym_3jet_pu140_thresholds_gev_)) rAsymPU140[v] += w;
+                    unsigned pass[1 + n_fixed_rate_menus_];
+                    for (int cs = 0; cs < nCS; ++cs) {
+                        pass[cs] = fixedRatePassMask(cutSet[cs][v], bkgEv[e]);
+                        for (int i = 0; i < nT; ++i) if (pass[cs] & (1u << i)) rIndiv[cs][v][i] += w;
+                    }
+                    for (int m = 0; m < nM; ++m)
+                        for (int kind = 0; kind < 2; ++kind) {
+                            const unsigned mm = pass[kind ? 1 + m : 0] & fixedRateMenuMask(m);
+                            if (mm) rOR[m][kind][v] += w;
+                            for (int i = 0; i < nT; ++i) if (mm == (1u << i)) rUniq[m][kind][v][i] += w;
+                            for (int i = 0; i < nT; ++i)
+                                if (mm & (1u << i)) for (int j = 0; j < nT; ++j) if (mm & (1u << j)) rPair[m][kind][v][i][j] += w;
+                            const bool menu = mm & smallRMask, cand = mm & (1u << fixed_rate_menu_lrj_sel_[m]);
+                            if (cand && menu) rPart[m][kind][v][0] += w;
+                            else if (cand)    rPart[m][kind][v][1] += w;
+                            else if (menu)    rPart[m][kind][v][2] += w;
+                        }
+                }
+            }
+
+            // Turn-on axes; truth and offline objects as in the existing turn-ons
+            const int nAx = 4, nPart = 4;   // split of an LRJ selection: 0 shared, 1 unique, 2 menu-only, 3 neither
+            const char* axTag[nAx] = { "truthLeadJetEt", "truth4thJetEt", "truthHT", "offlineLeadLRJEt" };
+            const TString axTitle[nAx] = {
+                "Truth Leading SRJ E_{T} [GeV]",
+                "Truth 4th Leading SRJ E_{T} [GeV]",
+                TString::Format("Truth H_{T} (jets E_{T} > %.0f GeV) [GeV]", truth_ht_jet_min_et_),
+                "Offline Leading LRJ E_{T} [GeV]" };
+            const int    axBins[nAx] = { 40, 40, 60, 75 };
+            const double axLo[nAx]   = { 0.0, 0.0, 0.0, 50.0 };
+            const double axHi[nAx]   = { 400.0, 200.0, 1500.0, 800.0 };
+            TH1F* hDen[nAx];
+            TH1F* hNum[1 + n_fixed_rate_menus_][n_fixed_rate_cone_variants_][n_fixed_rate_trigs_][nAx];
+            TH1F* hOR[n_fixed_rate_menus_][2][n_fixed_rate_cone_variants_][nAx];
+            TH1F* hPart[n_fixed_rate_menus_][2][n_fixed_rate_cone_variants_][nPart][nAx];
+            for (int a = 0; a < nAx; ++a) {
+                hDen[a] = bookTH1F(TString::Format("h_fixedRate_den_%s_%u", axTag[a], fileIt).Data(), "", axBins[a], axLo[a], axHi[a]);
+                for (int v = 0; v < nV; ++v) {
+                    const char* vn = fixed_rate_cone_variant_names_[v];
+                    for (int cs = 0; cs < nCS; ++cs)
+                        for (int i = 0; i < nT; ++i)
+                            hNum[cs][v][i][a] = bookTH1F(TString::Format("h_fixedRate_num_cs%d_%s_%s_%s_%u", cs, vn, trigTag[i], axTag[a], fileIt).Data(),
+                                                         "", axBins[a], axLo[a], axHi[a]);
+                    for (int m = 0; m < nM; ++m)
+                        for (int kind = 0; kind < 2; ++kind) {
+                            hOR[m][kind][v][a] = bookTH1F(TString::Format("h_fixedRate_numOR_%s_k%d_%s_%s_%u", fixed_rate_menu_tag_[m], kind, vn, axTag[a], fileIt).Data(),
+                                                          "", axBins[a], axLo[a], axHi[a]);
+                            for (int k = 0; k < nPart; ++k)
+                                hPart[m][kind][v][k][a] = bookTH1F(TString::Format("h_fixedRate_part_%s_k%d_%s_%d_%s_%u", fixed_rate_menu_tag_[m], kind, vn, k, axTag[a], fileIt).Data(),
+                                                                   "", axBins[a], axLo[a], axHi[a]);
+                        }
+                }
+            }
+
+            long long nSig = 0;
+            long long nPass[1 + n_fixed_rate_menus_][n_fixed_rate_cone_variants_][n_fixed_rate_trigs_] = {};
+            long long nUniqSig[n_fixed_rate_menus_][2][n_fixed_rate_cone_variants_][n_fixed_rate_trigs_] = {};
+            long long nORSig[n_fixed_rate_menus_][2][n_fixed_rate_cone_variants_] = {};
+            long long nPartEvt[n_fixed_rate_menus_][2][n_fixed_rate_cone_variants_][nPart] = {};
+            long long nAsymPU140[n_fixed_rate_cone_variants_] = {};
+            long long nPairSig[n_fixed_rate_menus_][2][n_fixed_rate_cone_variants_][n_fixed_rate_trigs_][n_fixed_rate_trigs_] = {};
+            for (unsigned int iEvt = 0; iEvt < num_processed_events_signal; iEvt++) {
+                if (kMaxEventsPerSlice >= 0 && iEvt >= (unsigned int)kMaxEventsPerSlice) break;
+                jetTaggerLeadingLRJsSignal->GetEntry(iEvt);
+                jetTaggerSubleadingLRJsSignal->GetEntry(iEvt);
+                leadingRecoAntiKt10UFOCSSKJetsSignal->GetEntry(iEvt);
+                truthAntiKt4TruthDressedWZJetsSignal->GetEntry(iEvt);
+                leadingTruthAntiKt4TruthDressedWZJetsSignal->GetEntry(iEvt);
+                gFexLeadingLRJSimTreeSignal->GetEntry(iEvt);
+                ++nSig;
+
+                // Turn-on x values; < 0 = object absent, event left out of that turn-on
+                double x[nAx] = { -1.0, -1.0, 0.0, -1.0 };
+                if (truthAntiKt4WZSRJLeadingEtValuesSignal->size() > 0) x[0] = truthAntiKt4WZSRJLeadingEtValuesSignal->at(0);
+                if (truthAntiKt4WZSRJEtValuesSignal->size() > 3)        x[1] = truthAntiKt4WZSRJEtValuesSignal->at(3);
+                for (double e : *truthAntiKt4WZSRJEtValuesSignal) if (e > truth_ht_jet_min_et_) x[2] += e;
+                if (recoAntiKt10LRJLeadingEtValuesSignal->size() > 0)   x[3] = recoAntiKt10LRJLeadingEtValuesSignal->at(0);
+                for (int a = 0; a < nAx; ++a) if (x[a] >= 0.0) hDen[a]->Fill(x[a]);
+
+                FixedRateEvent ev;
+                ev.lead  = jetTaggerLeadingLRJEtValuesSignal->size()    > 0 ? jetTaggerLeadingLRJEtValuesSignal->at(0)    : 0.0;
+                ev.subl  = jetTaggerSubleadingLRJEtValuesSignal->size() > 0 ? jetTaggerSubleadingLRJEtValuesSignal->at(0) : 0.0;
+                ev.nLead = nSubjetsLeadingLRJSignal[iEvt];
+                ev.nSubl = nSubjetsSubleadingLRJSignal[iEvt];
+                ev.gfex  = gFexLRJSimLeadingEtValuesSignal->size() > 0 ? gFexLRJSimLeadingEtValuesSignal->at(0) : 0.0;
+                for (int v = 0; v < nV; ++v) {
+                    if (!fixedRateConeAvailable[v]) continue;
+                    ev.et = sig_coneUncalibEt_perEvt[v][iEvt];
+                    ev.ht = sig_coneUncalibHT_perEvt[v][iEvt];
+                    nAsymPU140[v] += passAsym3Jet(ev.et[0], ev.et[1], ev.et[2], asym_3jet_pu140_thresholds_gev_);
+                    unsigned pass[1 + n_fixed_rate_menus_];
+                    for (int cs = 0; cs < nCS; ++cs) {
+                        pass[cs] = fixedRatePassMask(cutSet[cs][v], ev);
+                        for (int i = 0; i < nT; ++i) {
+                            if (!(pass[cs] & (1u << i))) continue;
+                            ++nPass[cs][v][i];
+                            for (int a = 0; a < nAx; ++a) if (x[a] >= 0.0) hNum[cs][v][i][a]->Fill(x[a]);
+                        }
+                    }
+                    for (int m = 0; m < nM; ++m)
+                        for (int kind = 0; kind < 2; ++kind) {
+                            const unsigned mm = pass[kind ? 1 + m : 0] & fixedRateMenuMask(m);
+                            if (mm) ++nORSig[m][kind][v];
+                            for (int i = 0; i < nT; ++i) if (mm == (1u << i)) ++nUniqSig[m][kind][v][i];
+                            for (int i = 0; i < nT; ++i)
+                                if (mm & (1u << i)) for (int j = 0; j < nT; ++j) if (mm & (1u << j)) ++nPairSig[m][kind][v][i][j];
+                            const bool menu = mm & smallRMask, cand = mm & (1u << fixed_rate_menu_lrj_sel_[m]);
+                            const int part = cand ? (menu ? 0 : 1) : (menu ? 2 : 3);
+                            ++nPartEvt[m][kind][v][part];
+                            for (int a = 0; a < nAx; ++a) {
+                                if (x[a] < 0.0) continue;
+                                if (mm) hOR[m][kind][v][a]->Fill(x[a]);
+                                hPart[m][kind][v][part][a]->Fill(x[a]);
+                            }
+                        }
+                }
+            }
+            const double nSigD = nSig > 0 ? (double)nSig : 1.0;
+
+            auto thrStr  = [](double thr) { return std::isfinite(thr) && thr >= 0.0 ? TString::Format("%.0f", thr) : TString("n/a"); };
+            auto rateStr = [](double hz) {
+                if (hz >= 1e6) return TString::Format("%.2f MHz", hz / 1e6);
+                if (hz >= 1e4) return TString::Format("%.0f kHz", hz / 1e3);
+                return TString::Format("%.1f kHz", hz / 1e3);
+            };
+            // Cut of selection i, plain text
+            auto cutPlain = [&](const FixedRateCuts& c, int i) -> TString {
+                switch (i) {
+                    case 0: return TString::Format("%.1f GeV", c.thrLead);
+                    case 1: return TString::Format("%.1f GeV", c.thr4th);
+                    case 2: return TString::Format("%.1f GeV", c.thrHT);
+                    case 3: return c.asymOn ? TString::Format("%.1f/%.1f/%.1f GeV", c.asym[0], c.asym[1], c.asym[2]) : TString("off");
+                    case 4: return TString::Format("%.1f GeV", c.thrLRJ);
+                    case 5: return c.subjOn ? TString::Format("%.0f/%.0f/%.0f/%.0f GeV", c.subj[0], c.subj[2], c.subj[3], c.subj[4]) : TString("off");
+                    default: return TString::Format("%.1f GeV", c.thrGFex);
+                }
+            };
+            std::cout << "\n=== [fixedRate] pair " << fileIt << " (" << nSig << " signal events) ===\n";
+            printf("  Subjet-based @ 40 kHz scan best point: eff %.4f, %.2f kHz; its cuts are for categories 0/2/3/4\n",
+                   subj40.bestEff, subj40.bestRate / 1e3);
+            for (int v = 0; v < nV; ++v) {
+                if (!fixedRateConeAvailable[v]) continue;
+                printf("  Uncalibrated %s WTA cone jets (H_T jets > %.0f GeV), independent cuts:\n", fixed_rate_cone_variant_names_[v], ht_uncalib_jet_min_et_);
+                for (int i = 0; i < nT; ++i)
+                    if (selOn(i)) printf("    %-12s %-24s rate %9.2f kHz  eff %.4f\n", trigTag[i], cutPlain(cutSet[0][v], i).Data(),
+                           rIndiv[0][v][i] / 1e3, nPass[0][v][i] / nSigD);
+                printf("    (earlier PU140 asym. thresholds %.0f/%.0f/%.0f GeV: eff = %.4f, rate = %.2f kHz)\n",
+                       asym_3jet_pu140_thresholds_gev_[0], asym_3jet_pu140_thresholds_gev_[1], asym_3jet_pu140_thresholds_gev_[2],
+                       nAsymPU140[v] / nSigD, rAsymPU140[v] / 1e3);
+                for (int m = 0; m < nM; ++m) {
+                    if (!menuOn(m)) continue;
+                    const FixedRateOverlapResult& ov = overlap[m][v];
+                    const unsigned mask = fixedRateMenuMask(m);
+                    printf("    Menu %s: unique-rate shares %s after %d sweep(s); asym. cuts x %.3f, subjet-based cuts x %.3f",
+                           fixed_rate_menu_name_[m], ov.converged ? "converged" : "NOT converged", ov.sweeps, ov.lambdaAsym, ov.lambdaSubj);
+                    if (ov.saturated) {
+                        printf("; SATURATED (loosest cut, target unique rate not reached):");
+                        for (int i = 0; i < nT; ++i) if (ov.saturated & (1u << i)) printf(" %s", trigTag[i]);
+                    }
+                    printf("\n");
+                    printf("      %-12s | %-24s %9s %9s %7s %7s | %-24s %9s %9s %7s %7s\n", "selection",
+                           "independent cut", "rate", "unique", "eff", "u.eff", "shares cut", "rate", "unique", "eff", "u.eff");
+                    for (int i = 0; i < nT; ++i) {
+                        if (!(mask & (1u << i))) continue;
+                        printf("      %-12s | %-24s %9.2f %9.2f %7.4f %7.4f | %-24s %9.2f %9.2f %7.4f %7.4f\n", trigTag[i],
+                               cutPlain(cutSet[0][v], i).Data(), rIndiv[0][v][i] / 1e3, rUniq[m][0][v][i] / 1e3, nPass[0][v][i] / nSigD, nUniqSig[m][0][v][i] / nSigD,
+                               cutPlain(cutSet[1 + m][v], i).Data(), rIndiv[1 + m][v][i] / 1e3, rUniq[m][1][v][i] / 1e3, nPass[1 + m][v][i] / nSigD, nUniqSig[m][1][v][i] / nSigD);
+                    }
+                    printf("      %-12s | %-24s %9.2f %9s %7.4f %7s | %-24s %9.2f %9s %7.4f %7s   [rates in kHz]\n", "any in menu",
+                           "", rOR[m][0][v] / 1e3, "", nORSig[m][0][v] / nSigD, "", "", rOR[m][1][v] / 1e3, "", nORSig[m][1][v] / nSigD, "");
+                    printf("      %s vs small-R  %10s %8s %8s %9s %8s | %10s %10s %10s [kHz]\n", trigTag[fixed_rate_menu_lrj_sel_[m]],
+                           "", "shared", "unique", "menu-only", "neither", "shared", "unique", "menu-only");
+                    for (int kind = 0; kind < 2; ++kind)
+                        printf("        %-30s %8.4f %8.4f %9.4f %8.4f | %10.2f %10.2f %10.2f\n", kind ? "shares" : "independent",
+                               nPartEvt[m][kind][v][0] / nSigD, nPartEvt[m][kind][v][1] / nSigD, nPartEvt[m][kind][v][2] / nSigD, nPartEvt[m][kind][v][3] / nSigD,
+                               rPart[m][kind][v][0] / 1e3, rPart[m][kind][v][1] / 1e3, rPart[m][kind][v][2] / 1e3);
+                }
+            }
+
+            const int selCol[n_fixed_rate_trigs_]    = { kP10Blue, kP10Orange, kP10Green, kP10Violet, kP10Red, kP10Brown, kP8Pink };
+            const int selMk[n_fixed_rate_trigs_]     = { 20, 21, 22, 33, 23, 29, 43 };
+            const int selMkOpen[n_fixed_rate_trigs_] = { 24, 25, 26, 27, 32, 30, 42 };   // open twins: independent cuts next to shares
+            const int orCol[n_fixed_rate_menus_]     = { kBlack, kP10Ash, kP6Grape };          // whole-menu (any selection) curves
+            const int orMk[n_fixed_rate_menus_]      = { 34, 47, 41 };
+            const int orMkOpen[n_fixed_rate_menus_]  = { 28, 46, 40 };
+            const int partCol[nPart] = { kP10Blue, kP10Red, kP10Cyan, kP10Gray };
+            const int partStackOrder[nPart] = { 0, 2, 1, 3 };   // bottom up: shared + menu-only = small-R eff., + unique = menu eff.
+            const double legY1 = 1.03 / 1.6;   // legends sit above y = 1 on the 0-1.6 axes
+            auto styleHist = [&](TH1F* h, int col, int mk) {
+                h->SetLineColor(col); h->SetMarkerColor(col); h->SetMarkerStyle(mk);
+                h->SetMarkerSize(1.0); h->SetLineWidth(2);
+                h->GetYaxis()->SetRangeUser(0.0, 1.6);
+                h->GetYaxis()->SetTitle("Emulated Trigger Efficiency (Signal)");
+            };
+            auto effClone = [&](TH1F* num, TH1F* den, const TString& name) {
+                TH1F* e = (TH1F*)num->Clone(name);
+                e->Divide(num, den, 1.0, 1.0, "B");
+                return e;
+            };
+            // x-axis cap per turn-on axis (axTag order)
+            const double axCap[nAx] = { turnon_x_max_gev_, turnon_x_max_gev_, turnon_ht_x_max_gev_, turnon_x_max_gev_ };
+            const std::string procLabel = ProcessLegendLabel(signalFiles[fileIt].second);
+            // Turn-on through DrawLRJTurnOn: ratio to the first curve, signal x distribution behind the curves
+            auto drawTurnOns = [&](const std::vector<TH1F*>& curves, const std::vector<TString>& labels, int a, int nCols,
+                                   const TString& header, const TString& /*canvasName*/, const TString& path) {
+                std::vector<TurnOnCurve> tcs;
+                for (size_t k = 0; k < curves.size(); ++k) {
+                    TurnOnCurve tc;
+                    tc.h = curves[k]; tc.label = labels[k].Data();
+                    tc.color = curves[k]->GetMarkerColor(); tc.marker = curves[k]->GetMarkerStyle();
+                    tcs.push_back(tc);
+                }
+                TurnOnOpts o;
+                o.xTitle       = axTitle[a].Data();
+                o.yTitle       = "Emulated Trigger Efficiency (Signal)";
+                o.refIndex     = 0;
+                o.refShortName = "first";
+                o.spectrum     = hDen[a];
+                o.processLabel = procLabel;
+                o.legendHeader = header.Data();
+                o.legendCols   = nCols;
+                DrawLRJTurnOn(tcs, o, path, axCap[a]);
+            };
+            for (int v = 0; v < nV; ++v) {
+                if (!fixedRateConeAvailable[v]) continue;
+                const char* vn = fixed_rate_cone_variant_names_[v];
+                // Legend text of selection i under cut set cs: cut, then the target rate (independent) or the rate and the
+                // unique rate within the menu (shares). "opt." = the asymmetric thresholds with the highest signal
+                // efficiency at <= asym_3jet_max_rate_hz_
+                auto selLabel = [&](int cs, int i) -> TString {
+                    const FixedRateCuts& c = cutSet[cs][v];
+                    TString cut;
+                    switch (i) {
+                        case 0: cut = TString::Format(": E_{T} > %s GeV", thrStr(c.thrLead).Data()); break;
+                        case 1: cut = TString::Format(": E_{T} > %s GeV", thrStr(c.thr4th).Data()); break;
+                        case 2: cut = TString::Format(" (jets > %.0f GeV) > %s GeV", ht_uncalib_jet_min_et_, thrStr(c.thrHT).Data()); break;
+                        case 3: cut = c.asymOn ? TString::Format("%s: E_{T} > %.0f, %.0f, %.0f GeV", cs ? "" : " (opt.)", c.asym[0], c.asym[1], c.asym[2])
+                                               : TString(": none"); break;
+                        case 4: cut = TString::Format(": E_{T} > %s GeV", thrStr(c.thrLRJ).Data()); break;
+                        case 5: cut = cs ? TString::Format(" (cuts x %.2f)", overlap[cs - 1][v].lambdaSubj) : TString(""); break;
+                        default: cut = TString::Format(": E_{T} > %s GeV", thrStr(c.thrGFex).Data()); break;
+                    }
+                    const TString rate = cs ? TString::Format("%s, %s unique", rateStr(rIndiv[cs][v][i]).Data(), rateStr(rUniq[cs - 1][1][v][i]).Data())
+                                            : (i == 3 ? rateStr(rIndiv[0][v][3]) : rateStr(trigTargetHz[i]));
+                    // integrated efficiency over all signal events
+                    return TString(trigName[i]) + cut + " (" + rate + TString::Format("; eff. %.3f)", nPass[cs][v][i] / nSigD);
+                };
+                auto orLabel = [&](int m, int kind) {
+                    return TString::Format("Any in %s menu (%s; eff. %.3f)", fixed_rate_menu_name_[m], rateStr(rOR[m][kind][v]).Data(),
+                                           nORSig[m][kind][v] / nSigD);
+                };
+                const TString kindNote[2] = { "independent cuts", "unique-rate shares" };
+                const TString smallRText = TString::Format("small-R: single jet, 4th jet, H_{T}, asym. 3-jet (%s)", vn);
+
+                // --- One plot set per cut set: independent (all six selections) and each menu's shares (its five) ---
+                for (int cs = 0; cs < nCS; ++cs) {
+                    const int m = cs - 1;   // menu of a shares set
+                    if (cs && !menuOn(m)) continue;
+                    const TString frDir = cs ? rateVsEffFileDir + "fixedRateSelections_withOverlap/" + fixed_rate_menu_tag_[m] + "/" + vn + "/"
+                                             : rateVsEffFileDir + "fixedRateSelections/" + vn + "/";
+                    gSystem->mkdir(frDir, true);
+                    const TString selHeader = cs ? TString::Format("Uncalibrated WTA cone jets, %s; %s menu, unique-rate shares", vn, fixed_rate_menu_name_[m])
+                                                 : TString::Format("Uncalibrated WTA cone jets, %s; independent cuts", vn);
+                    std::vector<int> sels;   // selections shown
+                    for (int i = 0; i < nT; ++i) if (selOn(i) && (!cs || (fixedRateMenuMask(m) & (1u << i)))) sels.push_back(i);
+                    std::vector<int> menus;  // whole-menu curves shown: both on the independent set, its own on a shares set
+                    for (int mm = 0; mm < nM; ++mm) if (menuOn(mm) && (!cs || mm == m)) menus.push_back(mm);
+                    const int kind = cs ? 1 : 0;
+
+                    // Rate vs efficiency: threshold-scan curves (individual rates) with this set's operating points, the
+                    // independent ones as open markers on a shares plot, and the whole menu; the asymmetric is a point
+                    {
+                        // Shares cuts are looser: extend the axis to their points, up to the bunch-crossing scale
+                        double reYHi = 3e5;
+                        if (cs) {
+                            for (int i : sels) reYHi = std::max(reYHi, 2.0 * rIndiv[cs][v][i]);
+                            reYHi = std::min(std::max(reYHi, 2.0 * rOR[m][1][v]), 3e7);
+                        }
+                        const double reYLo = 1e2;
+                        TCanvas cRE(TString::Format("cFixedRateRateVsEff_cs%d_%s_%u", cs, vn, fileIt), "Rate vs Eff, fixed-rate selections", 700, 600);
+                        cRE.SetLeftMargin(0.16); cRE.SetBottomMargin(0.16); cRE.SetTicks(1, 1); cRE.SetLogy();
+                        TH1F* frame = cRE.DrawFrame(0.0, reYLo, 1.0, reYHi);
+                        SetAxes(frame->GetXaxis(), "Signal Efficiency");
+                        SetAxes(frame->GetYaxis(), "Estimated Background Rate [Hz]");
+                        // Copy of a curve without its zero-rate points (log axis), ordered by efficiency
+                        auto scanCurve = [&](const TGraph* g, int s) -> TGraphErrors* {
+                            if (!g) return nullptr;
+                            auto* c = new TGraphErrors();
+                            c->SetName(TString::Format("gFixedRate_cs%d_%s_sel%d_%u", cs, vn, s, fileIt));
+                            for (int i = 0; i < g->GetN(); ++i) {
+                                if (g->GetY()[i] <= 0.0) continue;
+                                const int n = c->GetN();
+                                c->SetPoint(n, g->GetX()[i], g->GetY()[i]);
+                                c->SetPointError(n, 0.0, g->GetErrorY(i));
+                            }
+                            c->Sort();
+                            c->SetLineColor(selCol[s]); c->SetMarkerColor(selCol[s]); c->SetMarkerStyle(selMk[s]);
+                            c->SetLineWidth(2); c->SetMarkerSize(1.6);
+                            return c;
+                        };
+                        auto opPoint = [&](double eff, double rate, int col, int mk, double size, const TString& name) {
+                            auto* p = new TGraphErrors(1);
+                            p->SetName(name);
+                            p->SetPoint(0, eff, rate);
+                            p->SetLineColor(col); p->SetMarkerColor(col); p->SetMarkerStyle(mk);
+                            p->SetLineWidth(2); p->SetMarkerSize(size);
+                            return p;
+                        };
+                        const TGraph* scanSrc[n_fixed_rate_trigs_] = { frOutLead[v].gRate_vsEff, frOut4th[v].gRate_vsEff, frOutHT[v].gRate_vsEff,
+                                                                        nullptr, out.gRate_vsEff, global5.gRate_vsEff_combined,
+                                                                        out_gFEX_Sim_leading.gRate_vsEff };
+                        std::vector<TGraphErrors*> drawn;   // every curve and point, for the legend placement
+                        std::vector<FittedLegendEntry> leg;
+                        for (int i : sels) {
+                            TGraphErrors* curve = scanCurve(scanSrc[i], i);
+                            if (curve && curve->GetN() > 0) { curve->Draw("LX"); drawn.push_back(curve); }
+                            if (i == 3 && !cutSet[cs][v].asymOn) continue;
+                            const double size = (i == 3) ? 2.2 : 1.6;
+                            if (cs) {
+                                TGraphErrors* p0 = opPoint(nPass[0][v][i] / nSigD, rIndiv[0][v][i], selCol[i], selMkOpen[i], size,
+                                                           TString::Format("gFixedRateOp0_cs%d_%s_sel%d_%u", cs, vn, i, fileIt));
+                                p0->Draw("P"); drawn.push_back(p0);
+                            }
+                            TGraphErrors* p = opPoint(nPass[cs][v][i] / nSigD, rIndiv[cs][v][i], selCol[i], selMk[i], size,
+                                                      TString::Format("gFixedRateOp_cs%d_%s_sel%d_%u", cs, vn, i, fileIt));
+                            p->Draw("P"); drawn.push_back(p);
+                            leg.push_back({ (curve && curve->GetN() > 0) ? (TObject*)curve : (TObject*)p, selLabel(cs, i),
+                                            (curve && curve->GetN() > 0) ? "lp" : "p" });
+                        }
+                        TGraphErrors* orIndep = nullptr;
+                        for (int mm : menus) {
+                            if (cs) {
+                                orIndep = opPoint(nORSig[mm][0][v] / nSigD, rOR[mm][0][v], orCol[mm], orMkOpen[mm], 2.2,
+                                                  TString::Format("gFixedRateOR0_cs%d_%s_%d_%u", cs, vn, mm, fileIt));
+                                orIndep->Draw("P"); drawn.push_back(orIndep);
+                            }
+                            TGraphErrors* p = opPoint(nORSig[mm][kind][v] / nSigD, rOR[mm][kind][v], orCol[mm], orMk[mm], 2.2,
+                                                      TString::Format("gFixedRateOR_cs%d_%s_%d_%u", cs, vn, mm, fileIt));
+                            p->Draw("P"); drawn.push_back(p);
+                            leg.push_back({ p, orLabel(mm, kind), "p" });
+                        }
+                        if (orIndep) leg.push_back({ orIndep, "Open markers: independent cuts", "p" });
+                        // Legend in the first candidate region (frame fractions) that no curve point or operating point
+                        // enters; if every one is hit, the least crowded
+                        const double legBox[4][4] = { { 0.40, 0.00, 1.00, 0.45 },    // lower right
+                                                      { 0.00, 0.55, 0.60, 1.00 },    // upper left
+                                                      { 0.55, 0.45, 1.00, 1.00 },    // upper right
+                                                      { 0.00, 0.00, 1.00, 0.30 } };  // bottom band
+                        auto pointsInBox = [&](const double* b) {
+                            int n = 0;
+                            for (const TGraph* g : drawn)
+                                for (int i = 0; i < g->GetN(); ++i) {
+                                    const double y = g->GetY()[i];
+                                    if (y < reYLo || y > reYHi) continue;
+                                    const double fx = g->GetX()[i], fy = std::log10(y / reYLo) / std::log10(reYHi / reYLo);
+                                    if (fx >= b[0] && fx <= b[2] && fy >= b[1] && fy <= b[3]) ++n;
+                                }
+                            return n;
+                        };
+                        int boxIdx = 0, boxHits = -1;
+                        for (int k = 0; k < 4; ++k) {
+                            const int hits = pointsInBox(legBox[k]);
+                            if (boxHits < 0 || hits < boxHits) { boxHits = hits; boxIdx = k; }
+                            if (hits == 0) break;
+                        }
+                        DrawFittedLegend(leg, selHeader, legBox[boxIdx][0], legBox[boxIdx][1], legBox[boxIdx][2], legBox[boxIdx][3], 0);
+                        gPad->RedrawAxis();
+                        cRE.cd(); DrawATLASLabel(); cRE.SaveAs(frDir + "rate_vs_eff_fixedRateSelections.pdf");
+                    }
+
+                    // Turn-ons of the selections and the whole menu(s)
+                    for (int a = 0; a < nAx; ++a) {
+                        std::vector<TH1F*> curves;
+                        std::vector<TString> labels;
+                        for (int i : sels) {
+                            TH1F* e = effClone(hNum[cs][v][i][a], hDen[a], TString::Format("eff_fixedRate_cs%d_%s_sel%d_%s_%u", cs, vn, i, axTag[a], fileIt));
+                            styleHist(e, selCol[i], selMk[i]);
+                            curves.push_back(e); labels.push_back(selLabel(cs, i));
+                        }
+                        for (int mm : menus) {
+                            TH1F* e = effClone(hOR[mm][kind][v][a], hDen[a], TString::Format("eff_fixedRate_cs%d_%s_or%d_%s_%u", cs, vn, mm, axTag[a], fileIt));
+                            styleHist(e, orCol[mm], orMk[mm]);
+                            curves.push_back(e); labels.push_back(orLabel(mm, kind));
+                        }
+                        drawTurnOns(curves, labels, a, 2, selHeader, TString::Format("cFixedRateTurnOn_cs%d_%s_%s_%u", cs, axTag[a], vn, fileIt),
+                                    frDir + TString::Format("turnon_fixedRateSelections_vs_%s.pdf", axTag[a]));
+                    }
+
+                    // Efficiency split of the LRJ selection(s) against the small-R selections, stacked to 1 in every bin
+                    for (int mm : menus) {
+                        const int lrj = fixed_rate_menu_lrj_sel_[mm];
+                        const TString partLabel[nPart] = {
+                            TString::Format("Shared: eff. %.3f, %s", nPartEvt[mm][kind][v][0] / nSigD, rateStr(rPart[mm][kind][v][0]).Data()),
+                            TString::Format("Unique to LRJ: eff. %.3f, %s", nPartEvt[mm][kind][v][1] / nSigD, rateStr(rPart[mm][kind][v][1]).Data()),
+                            TString::Format("Small-R only: eff. %.3f, %s", nPartEvt[mm][kind][v][2] / nSigD, rateStr(rPart[mm][kind][v][2]).Data()),
+                            TString::Format("Neither: eff. %.3f", nPartEvt[mm][kind][v][3] / nSigD) };
+                        const TString partHeader = TString(trigName[lrj]) + " (" + rateStr(rIndiv[cs][v][lrj]) + ") vs " + smallRText + "; " + kindNote[kind];
+                        for (int a = 0; a < nAx; ++a) {
+                            TCanvas cP(TString::Format("cFixedRatePart_cs%d_%s_%s_%s_%u", cs, trigTag[lrj], axTag[a], vn, fileIt), "Efficiency split, fixed-rate selections", 900, 700);
+                            cP.cd();
+                            TH1F* frameP = (TH1F*)hDen[a]->Clone(TString::Format("framePart_cs%d_%s_%s_%s_%u", cs, trigTag[lrj], axTag[a], vn, fileIt));
+                            frameP->Reset();
+                            frameP->SetMinimum(0.0); frameP->SetMaximum(1.6);
+                            frameP->GetXaxis()->SetTitle(axTitle[a]);
+                            frameP->GetXaxis()->SetRangeUser(axLo[a], std::min(axHi[a], axCap[a]) - 1e-6);
+                            frameP->GetYaxis()->SetTitle("Fraction of Signal Events");
+                            frameP->Draw("AXIS");
+                            THStack* st = new THStack(TString::Format("stPart_cs%d_%s_%s_%s_%u", cs, trigTag[lrj], axTag[a], vn, fileIt), "");
+                            TH1F* frac[nPart];
+                            for (int k = 0; k < nPart; ++k) {
+                                frac[k] = (TH1F*)hPart[mm][kind][v][k][a]->Clone(TString::Format("fracPart_cs%d_%s_%s_%d_%s_%u", cs, trigTag[lrj], vn, k, axTag[a], fileIt));
+                                frac[k]->Divide(hPart[mm][kind][v][k][a], hDen[a]);
+                                frac[k]->SetFillColor(partCol[k]); frac[k]->SetLineColor(partCol[k]); frac[k]->SetFillStyle(1001);
+                            }
+                            for (int k : partStackOrder) st->Add(frac[k]);
+                            st->Draw("HIST SAME");
+                            TLine unity(axLo[a], 1.0, std::min(axHi[a], axCap[a]), 1.0);
+                            unity.SetLineColor(kGray + 2); unity.SetLineStyle(2);
+                            unity.Draw();
+                            std::vector<FittedLegendEntry> leg;
+                            for (int k = 0; k < nPart; ++k) leg.push_back({ frac[k], partLabel[k], "f" });
+                            DrawFittedLegend(leg, partHeader, 0.0, legY1, 1.0, 1.0);
+                            gPad->RedrawAxis();
+                            cP.cd(); DrawATLASLabel(); cP.SaveAs(frDir + TString::Format("effPartition_%s_vs_%s.pdf", trigTag[lrj], axTag[a]));
+                        }
+                    }
+
+                    // Unique efficiency of the LRJ selection(s) w.r.t. the small-R selections; on a shares plot the
+                    // independent-cut curve is the open-marker reference. The y axis leaves the top 3/8 for the legend
+                    for (int a = 0; a < nAx; ++a) {
+                        std::vector<TH1F*> curves;
+                        std::vector<TString> labels;
+                        for (int mm : menus) {
+                            const int lrj = fixed_rate_menu_lrj_sel_[mm];
+                            for (int k = cs ? 0 : kind; k <= kind; ++k) {
+                                TH1F* e = effClone(hPart[mm][k][v][1][a], hDen[a], TString::Format("effUnique_cs%d_%s_k%d_%s_%s_%u", cs, trigTag[lrj], k, vn, axTag[a], fileIt));
+                                e->SetLineColor(selCol[lrj]); e->SetMarkerColor(selCol[lrj]);
+                                e->SetMarkerStyle(k ? selMk[lrj] : (cs ? selMkOpen[lrj] : selMk[lrj]));
+                                e->SetMarkerSize(1.0); e->SetLineWidth(2);
+                                e->GetXaxis()->SetTitle(axTitle[a]);
+                                curves.push_back(e);
+                                labels.push_back(TString::Format("%s, %s: eff. %.3f, %s", trigName[lrj], kindNote[k].Data(),
+                                                                 nPartEvt[mm][k][v][1] / nSigD, rateStr(rPart[mm][k][v][1]).Data()));
+                            }
+                        }
+                        double yMaxU = 0.0;
+                        for (TH1F* e : curves)
+                            for (int b = 1; b <= e->GetNbinsX(); ++b) yMaxU = std::max(yMaxU, e->GetBinContent(b) + e->GetBinError(b));
+                        TCanvas cU(TString::Format("cFixedRateUnique_cs%d_%s_%s_%u", cs, axTag[a], vn, fileIt), "Unique efficiency, fixed-rate selections", 900, 700);
+                        cU.cd();
+                        curves[0]->SetMinimum(0.0);
+                        curves[0]->SetMaximum(1.6 * std::max(yMaxU, 0.05));
+                        curves[0]->GetYaxis()->SetTitle("Unique Efficiency (Signal)");
+                        curves[0]->GetXaxis()->SetRangeUser(axLo[a], std::min(axHi[a], axCap[a]) - 1e-6);
+                        curves[0]->Draw("E1");
+                        for (size_t k = 1; k < curves.size(); ++k) curves[k]->Draw("E1 SAME");
+                        std::vector<FittedLegendEntry> leg;
+                        for (size_t k = 0; k < curves.size(); ++k) leg.push_back({ curves[k], labels[k], "lp" });
+                        DrawFittedLegend(leg, "Not accepted by the " + smallRText, 0.0, legY1, 1.0, 1.0);
+                        cU.cd(); DrawATLASLabel(); cU.SaveAs(frDir + TString::Format("uniqueEff_vs_%s.pdf", axTag[a]));
+                    }
+                }
+
+                // --- Per menu: each selection and the whole menu, independent cuts (open) vs unique-rate shares ---
+                for (int m = 0; m < nM; ++m) {
+                    if (!menuOn(m)) continue;
+                    const TString cmpDir = rateVsEffFileDir + "fixedRateSelections_overlapComparison/" + fixed_rate_menu_tag_[m] + "/" + vn + "/";
+                    gSystem->mkdir(cmpDir, true);
+                    const TString cmpHeader = TString::Format("Uncalibrated WTA cone jets, %s; %s menu, shares %s", vn, fixed_rate_menu_name_[m],
+                                                              overlap[m][v].converged ? "converged" : "NOT converged");
+                    for (int s = 0; s <= nT; ++s) {
+                        const bool isMenu = (s == nT);
+                        if (!isMenu && !(fixedRateMenuMask(m) & (1u << s))) continue;
+                        if (s == 3 && !cutSet[0][v].asymOn) continue;
+                        const char* tag = isMenu ? "anyInMenu" : trigTag[s];
+                        for (int a = 0; a < nAx; ++a) {
+                            std::vector<TH1F*> curves;
+                            std::vector<TString> labels;
+                            for (int kind = 0; kind < 2; ++kind) {
+                                TH1F* num = isMenu ? hOR[m][kind][v][a] : hNum[kind ? 1 + m : 0][v][s][a];
+                                TH1F* e = effClone(num, hDen[a], TString::Format("effCmp_%s_k%d_%s_%s_%s_%u", fixed_rate_menu_tag_[m], kind, tag, vn, axTag[a], fileIt));
+                                if (isMenu) styleHist(e, orCol[m], kind ? orMk[m] : orMkOpen[m]);
+                                else        styleHist(e, selCol[s], kind ? selMk[s] : selMkOpen[s]);
+                                curves.push_back(e);
+                                labels.push_back(kindNote[kind] + ": " + (isMenu ? orLabel(m, kind) : selLabel(kind ? 1 + m : 0, s)));
+                            }
+                            drawTurnOns(curves, labels, a, 1, cmpHeader,
+                                        TString::Format("cFixedRateCmp_%s_%s_%s_%s_%u", fixed_rate_menu_tag_[m], tag, axTag[a], vn, fileIt),
+                                        cmpDir + TString::Format("turnon_%s_independentVsShares_vs_%s.pdf", tag, axTag[a]));
+                        }
+                    }
+
+                    // Overlap matrix of the menu: row = selection, column = also accepted by, diagonal = accepted by no
+                    // other selection in the menu; fractions of the row selection's events
+                    {
+                        std::vector<int> menuSel;
+                        for (int i = 0; i < nT; ++i) if (fixedRateMenuMask(m) & (1u << i)) menuSel.push_back(i);
+                        const int nS = (int)menuSel.size();
+                        const TString prevTextFormat = gStyle->GetPaintTextFormat();
+                        gStyle->SetPaintTextFormat(".2f");
+                        gStyle->SetPalette(1);
+                        for (int kind = 0; kind < 2; ++kind)
+                            for (int smp = 0; smp < 2; ++smp) {   // 0 signal (event counts), 1 background (rate-weighted)
+                                const TString mName = TString::Format("overlapMatrix_%s_k%d_s%d_%s_%u", fixed_rate_menu_tag_[m], kind, smp, vn, fileIt);
+                                TH2F* hM = new TH2F(mName, "", nS, 0.0, nS, nS, 0.0, nS);
+                                hM->SetDirectory(nullptr);
+                                for (int r = 0; r < nS; ++r) {
+                                    const int i = menuSel[r];
+                                    const double norm = smp ? rPair[m][kind][v][i][i] : (double)nPairSig[m][kind][v][i][i];
+                                    for (int col = 0; col < nS; ++col) {
+                                        const int j = menuSel[col];
+                                        const double num = (i == j) ? (smp ? rUniq[m][kind][v][i] : (double)nUniqSig[m][kind][v][i])
+                                                                    : (smp ? rPair[m][kind][v][i][j] : (double)nPairSig[m][kind][v][i][j]);
+                                        hM->SetBinContent(col + 1, nS - r, norm > 0.0 ? num / norm : 0.0);
+                                    }
+                                    hM->GetXaxis()->SetBinLabel(r + 1, trigName[i]);
+                                    hM->GetYaxis()->SetBinLabel(nS - r, trigName[i]);
+                                }
+                                hM->SetMinimum(0.0); hM->SetMaximum(1.0);
+                                hM->SetStats(0);
+                                hM->SetMarkerSize(1.6);   // cell text size
+                                hM->GetXaxis()->SetTitle("Also accepted by");
+                                hM->GetYaxis()->SetTitle("Accepted by");
+                                hM->GetZaxis()->SetTitle("Fraction of row events (diagonal: unique)");
+                                hM->GetXaxis()->SetLabelSize(0.045); hM->GetYaxis()->SetLabelSize(0.045);
+                                hM->GetYaxis()->SetTitleOffset(1.9);
+                                TCanvas cM(mName + "_c", "Overlap matrix", 800, 700);
+                                cM.SetLeftMargin(0.22); cM.SetRightMargin(0.17); cM.SetBottomMargin(0.20);
+                                hM->Draw("COLZ TEXT");
+                                TLatex note; note.SetNDC(); note.SetTextFont(42); note.SetTextSize(0.028);
+                                note.DrawLatex(0.22, 0.03, TString::Format("%s menu, %s cone jets; %s; %s", fixed_rate_menu_name_[m], vn,
+                                                                           kindNote[kind].Data(), smp ? "background (rate-weighted)" : "signal"));
+                                cM.cd(); DrawATLASLabel();
+                                cM.SaveAs(cmpDir + TString::Format("overlapMatrix_%s_%s.pdf", kind ? "shares" : "independent", smp ? "background" : "signal"));
+                            }
+                        gStyle->SetPaintTextFormat(prevTextFormat);
+                    }
+                }
+            }
+            _lap(Form("[file %u] fixed-rate selections", fileIt));
+        }
+
+        // 40 kHz subleading E_T-only thresholds: tagger as thr_ET_only_40kHz_p (first bin with rate <= 40 kHz), gFEX (resim)
+        // interpolated as its leading
+        double thr_ET_only_subl_40kHz_p = -1.0, rate_ET_only_subl_40kHz_p = -1.0;
+        for (int ix = 1; ix <= out_subleading.hRate_vsThr->GetNbinsX(); ++ix)
+            if (out_subleading.hRate_vsThr->GetBinContent(ix) <= 4.0e4) {
+                thr_ET_only_subl_40kHz_p  = out_subleading.hRate_vsThr->GetXaxis()->GetBinLowEdge(ix);
+                rate_ET_only_subl_40kHz_p = out_subleading.hRate_vsThr->GetBinContent(ix);
+                break;
+            }
+        const double gFEX_Sim_40kHz_Threshold_Subleading = FindThrForRate(out_gFEX_Sim_subleading.hRate_vsThr, 4.0e4);
+
+        // ======= Boosted offline selection: the 40 kHz LRJ triggers =======
+        // Offline SoftDrop UFOCSSK LRJs: lead. E_T > boosted_lead_et_min_gev_, subl. E_T > boosted_subl_et_min_gev_, both
+        // m > boosted_mass_min_gev_. Turn-on vs offline subl. E_T for events passing the full selection (grey spectrum: the same
+        // events). Signal only, thresholds from the existing state: no compute re-run needed.
+        {
+            // SoftDrop pointers (offlineSD*) are bound to whichever tree holds SoftDrop under useSoftDropOfflineLRJ
+            TTree* sdLeadTree = useSoftDropOfflineLRJ ? leadingRecoAntiKt10UFOCSSKJetsSignal    : leadingRecoAntiKt10UFOCSSKSoftDropJetsSignal;
+            TTree* sdSublTree = useSoftDropOfflineLRJ ? subleadingRecoAntiKt10UFOCSSKJetsSignal : subleadingRecoAntiKt10UFOCSSKSoftDropJetsSignal;
+            if (!sdLeadTree || !sdSublTree) {
+                std::cerr << "[boosted] no SoftDrop UFOCSSK LRJ trees in the signal file; skipping the boosted-selection turn-on\n";
+            } else {
+                const int nB = 5;            // gFEX lead., gFEX subl., subjet-based, tagger lead., tagger subl.
+                const char* bTag[nB]  = { "gFexLead", "gFexSubl", "subjetBased", "tagLead", "tagSubl" };
+                const char* bName[nB] = { "gFEX LRJ (lead.)", "gFEX LRJ (subl.)", "Subjet-based LRJ", "Lead. LRJ", "Subl. LRJ" };
+                const int bCol[nB] = { kP8Pink, kP10Violet, kP10Brown, kP10Red, kP10Blue };
+                const int bMk[nB]  = { 43, 33, 29, 23, 20 };
+                const double thrTagSubl = thr_ET_only_subl_40kHz_p, rateTagSubl = rate_ET_only_subl_40kHz_p;
+                const double thrGFexSubl = gFEX_Sim_40kHz_Threshold_Subleading;
+                // Subjet-based: the 40 kHz scan point, categories as in the fixed-rate selections
+                const BestPoint5_EtOnly& subj40b = global5.bestPoints[2];
+                FixedRateCuts subjCuts;
+                subjCuts.subjOn = subj40b.bestEff > 0.0 || subj40b.bestRate > 0.0;
+                for (int k = 0; k < 5; ++k) subjCuts.subj[k] = subj40b.bestEtCut[k];
+                const double bThr[nB] = { gFEX_Sim_40kHz_Threshold_Leading, thrGFexSubl, -1.0, thr_ET_only_40kHz_p, thrTagSubl };
+                auto thrOn = [](double t) { return std::isfinite(t) && t >= 0.0; };
+                bool bOn[nB];
+                for (int k = 0; k < nB; ++k) bOn[k] = (k == 2) ? subjCuts.subjOn : thrOn(bThr[k]);
+
+                // Boosted selection (filled markers) and all events (open markers), both vs offline subl. SoftDrop E_T
+                const int bMkOpen[nB] = { 42, 27, 30, 32, 24 };
+                TH1F* hDenB    = bookTH1F(TString::Format("h_boosted_den_%u", fileIt).Data(), "", 75, 50.0, 800.0);
+                TH1F* hDenAllB = bookTH1F(TString::Format("h_boosted_denAll_%u", fileIt).Data(), "", 75, 50.0, 800.0);
+                TH1F* hNumB[nB];
+                TH1F* hNumAllB[nB];
+                for (int k = 0; k < nB; ++k) {
+                    hNumB[k]    = bookTH1F(TString::Format("h_boosted_num_%s_%u", bTag[k], fileIt).Data(), "", 75, 50.0, 800.0);
+                    hNumAllB[k] = bookTH1F(TString::Format("h_boosted_numAll_%s_%u", bTag[k], fileIt).Data(), "", 75, 50.0, 800.0);
+                }
+                long long nAllB = 0, nDenB = 0, nSelB = 0, nSelPassB[nB] = {}, nAllPassB[nB] = {};
+                for (unsigned int iEvt = 0; iEvt < num_processed_events_signal; iEvt++) {
+                    if (kMaxEventsPerSlice >= 0 && iEvt >= (unsigned int)kMaxEventsPerSlice) break;
+                    ++nAllB;
+                    sdLeadTree->GetEntry(iEvt);
+                    sdSublTree->GetEntry(iEvt);
+                    // x value for both sets; events without a subl. SoftDrop LRJ count only in the all-events integrated eff.
+                    const bool hasSubl = !offlineSDSubleadingEtValuesSignal->empty();
+                    const double offSubl = hasSubl ? offlineSDSubleadingEtValuesSignal->at(0) : -1.0;
+                    const bool passOff = hasSubl && !offlineSDLeadingEtValuesSignal->empty()
+                        && !offlineSDLeadingMassValuesSignal->empty() && !offlineSDSubleadingMassValuesSignal->empty()
+                        && offlineSDLeadingEtValuesSignal->at(0) > boosted_lead_et_min_gev_
+                        && offlineSDLeadingMassValuesSignal->at(0) > boosted_mass_min_gev_
+                        && offlineSDSubleadingMassValuesSignal->at(0) > boosted_mass_min_gev_;
+                    jetTaggerLeadingLRJsSignal->GetEntry(iEvt);
+                    jetTaggerSubleadingLRJsSignal->GetEntry(iEvt);
+                    gFexLeadingLRJSimTreeSignal->GetEntry(iEvt);
+                    gFexSubleadingLRJSimTreeSignal->GetEntry(iEvt);
+                    // A missing trigger jet counts as E_T = 0
+                    FixedRateEvent ev;
+                    ev.lead  = jetTaggerLeadingLRJEtValuesSignal->size()    > 0 ? jetTaggerLeadingLRJEtValuesSignal->at(0)    : 0.0;
+                    ev.subl  = jetTaggerSubleadingLRJEtValuesSignal->size() > 0 ? jetTaggerSubleadingLRJEtValuesSignal->at(0) : 0.0;
+                    ev.nLead = nSubjetsLeadingLRJSignal[iEvt];
+                    ev.nSubl = nSubjetsSubleadingLRJSignal[iEvt];
+                    const double gLead = gFexLRJSimLeadingEtValuesSignal->size()    > 0 ? gFexLRJSimLeadingEtValuesSignal->at(0)    : 0.0;
+                    const double gSubl = gFexLRJSimSubleadingEtValuesSignal->size() > 0 ? gFexLRJSimSubleadingEtValuesSignal->at(0) : 0.0;
+                    const bool pass[nB] = { bOn[0] && gLead >= bThr[0], bOn[1] && gSubl >= bThr[1], fixedRatePass(5, subjCuts, ev),
+                                            bOn[3] && ev.lead >= bThr[3], bOn[4] && ev.subl >= bThr[4] };
+                    if (hasSubl) hDenAllB->Fill(offSubl);
+                    for (int k = 0; k < nB; ++k) {
+                        if (!pass[k]) continue;
+                        ++nAllPassB[k];
+                        if (hasSubl) hNumAllB[k]->Fill(offSubl);
+                    }
+                    if (!passOff) continue;
+                    ++nDenB;
+                    // Filled curves and the grey spectrum: the full selection only (subl. E_T cut included)
+                    if (offSubl <= boosted_subl_et_min_gev_) continue;
+                    ++nSelB;
+                    hDenB->Fill(offSubl);
+                    for (int k = 0; k < nB; ++k) {
+                        if (!pass[k]) continue;
+                        hNumB[k]->Fill(offSubl);
+                        ++nSelPassB[k];
+                    }
+                }
+                const double nSelBD = nSelB > 0 ? (double)nSelB : 1.0;
+                const double nAllBD = nAllB > 0 ? (double)nAllB : 1.0;
+
+                printf("\n=== [boosted] pair %u: SoftDrop UFOCSSK LRJs, lead. E_T > %.0f GeV, both m > %.0f GeV: %lld of %lld signal events;"
+                       " + subl. E_T > %.0f GeV: %lld (filled curves) ===\n", fileIt, boosted_lead_et_min_gev_, boosted_mass_min_gev_,
+                       nDenB, nAllB, boosted_subl_et_min_gev_, nSelB);
+                for (int k = 0; k < nB; ++k) {
+                    if (k == 2) printf("  %-18s cuts %.0f/%.0f/%.0f/%.0f GeV (categories 0/2/3/4; scan %.2f kHz)", bName[k],
+                                       subjCuts.subj[0], subjCuts.subj[2], subjCuts.subj[3], subjCuts.subj[4], subj40b.bestRate / 1e3);
+                    else        printf("  %-18s E_T > %7.1f GeV", bName[k], bThr[k]);
+                    if (k == 4 && rateTagSubl >= 0.0) printf(" (%.2f kHz)", rateTagSubl / 1e3);
+                    printf("%s  eff %.4f (selection), %.4f (all events)\n", bOn[k] ? "" : " [off]", nSelPassB[k] / nSelBD, nAllPassB[k] / nAllBD);
+                }
+
+                // Interleaved so each two-column legend row is one trigger: selection | all events
+                std::vector<TurnOnCurve> tcs;
+                auto addCurve = [&](int k, bool all) {
+                    TH1F* num = all ? hNumAllB[k] : hNumB[k];
+                    TH1F* e = (TH1F*)num->Clone(TString::Format("h_boosted_eff%s_%s_%u", all ? "All" : "", bTag[k], fileIt));
+                    e->Divide(num, all ? hDenAllB : hDenB, 1.0, 1.0, "B");
+                    const int mk = all ? bMkOpen[k] : bMk[k];
+                    e->SetLineColor(bCol[k]); e->SetMarkerColor(bCol[k]); e->SetMarkerStyle(mk);
+                    e->SetMarkerSize(1.0); e->SetLineWidth(2);
+                    TurnOnCurve tc;
+                    tc.h = e; tc.color = bCol[k]; tc.marker = mk;
+                    const TString cut = (k == 2) ? TString("") : TString::Format(": E_{T} > %.0f GeV", bThr[k]);
+                    tc.label = all ? TString::Format("%s, all events (eff. %.3f)", bName[k], nAllPassB[k] / nAllBD).Data()
+                                   : (TString(bName[k]) + cut + TString::Format(" (40 kHz; sel. eff. %.3f)", nSelPassB[k] / nSelBD)).Data();
+                    tcs.push_back(tc);
+                };
+                for (int k = 0; k < nB; ++k) {
+                    if (!bOn[k]) continue;
+                    addCurve(k, false);
+                    addCurve(k, true);
+                }
+                if (!tcs.empty() && nSelB > 0) {
+                    const TString bDir = rateVsEffFileDir + "fixedRateSelections_boosted/";
+                    gSystem->mkdir(bDir, true);
+                    TurnOnOpts o;
+                    o.xTitle       = "Offline Subleading SoftDrop LRJ E_{T} [GeV]";
+                    o.yTitle       = "Emulated Trigger Efficiency (Signal)";
+                    o.refIndex     = 0;
+                    o.refShortName = "first";
+                    o.spectrum     = hDenB;
+                    o.spectrumLabel = "Offline boosted selection";
+                    o.processLabel = ProcessLegendLabel(signalFiles[fileIt].second);
+                    o.legendCols   = 2;
+                    o.legendHeader = TString::Format("Filled: lead. E_{T} > %.0f, subl. E_{T} > %.0f, both m > %.0f GeV; open: all events",
+                                                     boosted_lead_et_min_gev_, boosted_subl_et_min_gev_, boosted_mass_min_gev_).Data();
+                    DrawLRJTurnOn(tcs, o, bDir + TString::Format("turnon_lead%.0f_subl%.0f_m%.0f_vs_offlineSublSDLRJEt.pdf",
+                                                                 boosted_lead_et_min_gev_, boosted_subl_et_min_gev_, boosted_mass_min_gev_));
+                }
+            }
+            _lap(Form("[file %u] boosted-selection turn-on", fileIt));
+        }
+
+        // ======= Plateau-optimized subjet-based selections @ 40 kHz =======
+        // The scan's max-efficiency point, its lowest offline lead. / subl. LRJ E_T plateau points, and the E_T-only tagger
+        // and gFEX (resim) leading / subleading selections, all at 40 kHz. Rate vs efficiency (scan curves, the three
+        // subjet-based points) and turn-ons vs offline leading and subleading LRJ E_T, the legend giving each curve's
+        // plateau start on that axis and its integrated efficiency over all signal events. Signal only, from plCat & co.
+        {
+            const int nS = 7;
+            const char* sTag[nS] = { "subjMaxEff", "subjPlateauLead", "subjPlateauSubl", "tagLead", "tagSubl", "gFexLead", "gFexSubl" };
+            const int sCol[nS] = { kP10Brown, kP10Green, kP10Orange, kP10Red, kP10Blue, kP8Pink, kP10Violet };
+            const int sMk[nS]  = { 29, 21, 22, 23, 20, 43, 47 };
+            const BestPoint5_EtOnly* subjPt[3] = { &global5.bestPoints[2],
+                global5.bestPlateauPoints[0].size() > 2 ? &global5.bestPlateauPoints[0][2] : nullptr,
+                global5.bestPlateauPoints[1].size() > 2 ? &global5.bestPlateauPoints[1][2] : nullptr };
+            const double sThr[nS] = { -1.0, -1.0, -1.0, thr_ET_only_40kHz_p, thr_ET_only_subl_40kHz_p,
+                                      gFEX_Sim_40kHz_Threshold_Leading, gFEX_Sim_40kHz_Threshold_Subleading };
+            FixedRateCuts subjCut[3];
+            bool sOn[nS];
+            for (int k = 0; k < 3; ++k) {
+                const BestPoint5_EtOnly* bp = subjPt[k];
+                subjCut[k].subjOn = bp && (bp->bestEff > 0.0 || bp->bestRate > 0.0);   // no point found: off
+                if (bp) for (int c = 0; c < 5; ++c) subjCut[k].subj[c] = bp->bestEtCut[c];
+                sOn[k] = subjCut[k].subjOn;
+            }
+            for (int k = 3; k < nS; ++k) sOn[k] = std::isfinite(sThr[k]) && sThr[k] >= 0.0;
+            const TString sName[nS] = {
+                "Subjet-based, max. eff.", "Subjet-based, lead. plateau opt.", "Subjet-based, subl. plateau opt.",
+                TString::Format("Lead. LRJ: E_{T} > %.0f GeV", sThr[3]), TString::Format("Subl. LRJ: E_{T} > %.0f GeV", sThr[4]),
+                TString::Format("gFEX LRJ (lead.): E_{T} > %.0f GeV", sThr[5]), TString::Format("gFEX LRJ (subl.): E_{T} > %.0f GeV", sThr[6]) };
+            auto cutsStr = [&](int k) {   // category 0/2/3/4 cuts of a subjet-based selection
+                const BestPoint5_EtOnly* bp = subjPt[k];
+                return TString::Format("%.0f/%.0f/%.0f/%.0f GeV", bp->bestEtCut[0], bp->bestEtCut[2], bp->bestEtCut[3], bp->bestEtCut[4]);
+            };
+
+            const char* axTagP[2]   = { "offlineLeadLRJEt", "offlineSublLRJEt" };
+            const char* axTitleP[2] = { "Offline Leading LRJ E_{T} [GeV]", "Offline Subleading LRJ E_{T} [GeV]" };
+            TH1F* hDenP[2];
+            TH1F* hNumP[2][nS];
+            std::vector<double> plNum[2][nS];   // passing events per merged plateau bin
+            for (int a = 0; a < 2; ++a) {
+                hDenP[a] = bookTH1F(TString::Format("h_subjPlateau_den_%s_%u", axTagP[a], fileIt).Data(), "", 75, 50.0, 800.0);
+                for (int k = 0; k < nS; ++k) {
+                    hNumP[a][k] = bookTH1F(TString::Format("h_subjPlateau_num_%s_%s_%u", sTag[k], axTagP[a], fileIt).Data(), "", 75, 50.0, 800.0);
+                    plNum[a][k].assign(std::max(1, plateauIn.nB[a]), 0.0);
+                }
+            }
+            long long nPassP[nS] = {};
+            const size_t nEvP = plCat.size();
+            for (size_t e = 0; e < nEvP; ++e) {
+                FixedRateEvent ev;
+                ev.lead = plTagLead[e]; ev.subl = plTagSubl[e]; ev.nLead = plNLead[e]; ev.nSubl = plNSubl[e];
+                const bool pass[nS] = { fixedRatePass(5, subjCut[0], ev), fixedRatePass(5, subjCut[1], ev), fixedRatePass(5, subjCut[2], ev),
+                                        sOn[3] && ev.lead >= sThr[3], sOn[4] && ev.subl >= sThr[4],
+                                        sOn[5] && plGFexLead[e] >= sThr[5], sOn[6] && plGFexSubl[e] >= sThr[6] };
+                for (int k = 0; k < nS; ++k) nPassP[k] += pass[k];
+                for (int a = 0; a < 2; ++a) {
+                    const double x = plOffEt[a][e];
+                    if (x < 0.0) continue;
+                    hDenP[a]->Fill(x);
+                    const int b = plateauIn.bin(a, x);
+                    for (int k = 0; k < nS; ++k) {
+                        if (!pass[k]) continue;
+                        hNumP[a][k]->Fill(x);
+                        if (b >= 0) plNum[a][k][b] += 1.0;
+                    }
+                }
+            }
+            const double nEvPD = nEvP > 0 ? (double)nEvP : 1.0;
+            auto plateauStr = [&](int a, int k) {
+                const double et = plateauIn.plateauEt(a, plateauIn.plateauBin(a, [&](int b) { return plNum[a][k][b]; }));
+                return et >= 0.0 ? TString::Format("%.0f GeV", et) : TString("none");
+            };
+
+            printf("\n=== [subjPlateau] pair %u: 40 kHz selections over %zu signal events (plateau: eff. >= %.2f) ===\n",
+                   fileIt, nEvP, subjet_plateau_eff_min_);
+            for (int k = 0; k < nS; ++k) {
+                if (!sOn[k]) { printf("  %-36s off\n", sName[k].Data()); continue; }
+                printf("  %-36s %-22s eff %.4f  plateau lead. %-9s subl. %s\n", sName[k].Data(), k < 3 ? cutsStr(k).Data() : "",
+                       nPassP[k] / nEvPD, plateauStr(0, k).Data(), plateauStr(1, k).Data());
+            }
+
+            const TString pDir = rateVsEffFileDir + "subjetBasedPlateauOpt/";
+            gSystem->mkdir(pDir, true);
+            const std::string procLabelP = ProcessLegendLabel(signalFiles[fileIt].second);
+
+            // Rate vs efficiency: scan curves, the three subjet-based operating points, 40 kHz dashed
+            {
+                const double yLo = 1e2, yHi = 3e5;
+                TCanvas cRE(TString::Format("cSubjPlateauRateVsEff_%u", fileIt), "Rate vs Eff, plateau-optimized subjet-based", 700, 600);
+                cRE.SetLeftMargin(0.16); cRE.SetBottomMargin(0.16); cRE.SetTicks(1, 1); cRE.SetLogy();
+                TH1F* frame = cRE.DrawFrame(0.0, yLo, 1.0, yHi);
+                SetAxes(frame->GetXaxis(), "Signal Efficiency");
+                SetAxes(frame->GetYaxis(), "Estimated Background Rate [Hz]");
+                TLine* l40 = new TLine(0.0, 4.0e4, 1.0, 4.0e4);
+                l40->SetLineStyle(2); l40->SetLineColor(kGray + 2); l40->Draw();
+                std::vector<FittedLegendEntry> leg;
+                auto scanCurve = [&](const TGraph* g, int k, const TString& label) {
+                    if (!g) return;
+                    auto* c = new TGraph();
+                    c->SetName(TString::Format("gSubjPlateauScan_%s_%u", sTag[k], fileIt));
+                    for (int i = 0; i < g->GetN(); ++i) if (g->GetY()[i] > 0.0) c->SetPoint(c->GetN(), g->GetX()[i], g->GetY()[i]);
+                    if (c->GetN() == 0) return;
+                    c->Sort();
+                    c->SetLineColor(sCol[k]); c->SetLineWidth(2);
+                    c->Draw("L");
+                    leg.push_back({ c, label, "l" });
+                };
+                scanCurve(global5.gRate_vsEff_combined, 0, TString::Format("Subjet-based scan (%.0f GeV bins)", 500.0 / subjet_scan_nbins_));
+                scanCurve(out.gRate_vsEff, 3, "Lead. LRJ E_{T} scan");
+                scanCurve(out_subleading.gRate_vsEff, 4, "Subl. LRJ E_{T} scan");
+                scanCurve(out_gFEX_Sim_leading.gRate_vsEff, 5, "gFEX LRJ (lead.) E_{T} scan");
+                scanCurve(out_gFEX_Sim_subleading.gRate_vsEff, 6, "gFEX LRJ (subl.) E_{T} scan");
+                for (int k = 0; k < 3; ++k) {
+                    if (!sOn[k]) continue;
+                    auto* p = new TGraph(1);
+                    p->SetName(TString::Format("gSubjPlateauOp_%s_%u", sTag[k], fileIt));
+                    p->SetPoint(0, subjPt[k]->bestEff, subjPt[k]->bestRate);
+                    p->SetMarkerColor(sCol[k]); p->SetMarkerStyle(sMk[k]); p->SetMarkerSize(2.0);
+                    p->Draw("P");
+                    leg.push_back({ p, TString::Format("%s: %s (%s kHz)", sName[k].Data(), cutsStr(k).Data(),
+                                                       TString::Format("%.1f", subjPt[k]->bestRate / 1e3).Data()), "p" });
+                }
+                DrawFittedLegend(leg, "40 kHz dashed", 0.0, 0.55, 0.62, 1.0, 1);
+                gPad->RedrawAxis();
+                cRE.cd(); DrawATLASLabel(); cRE.SaveAs(pDir + "rate_vs_eff_subjetBasedPlateauOpt_40kHz.pdf");
+            }
+
+            // Turn-ons vs offline leading and subleading LRJ E_T, ratio to the max-efficiency subjet-based selection
+            for (int a = 0; a < 2; ++a) {
+                if (hDenP[a]->GetEntries() <= 0) continue;
+                std::vector<TurnOnCurve> tcs;
+                for (int k = 0; k < nS; ++k) {
+                    if (!sOn[k]) continue;
+                    TH1F* e = (TH1F*)hNumP[a][k]->Clone(TString::Format("h_subjPlateau_eff_%s_%s_%u", sTag[k], axTagP[a], fileIt));
+                    e->Divide(hNumP[a][k], hDenP[a], 1.0, 1.0, "B");
+                    e->SetLineColor(sCol[k]); e->SetMarkerColor(sCol[k]); e->SetMarkerStyle(sMk[k]);
+                    e->SetMarkerSize(1.0); e->SetLineWidth(2);
+                    TurnOnCurve tc;
+                    tc.h = e; tc.color = sCol[k]; tc.marker = sMk[k];
+                    const TString cuts = (k < 3) ? TString(": ") + cutsStr(k) : TString("");
+                    tc.label = (sName[k] + cuts + TString::Format(" (plateau %s; eff. %.3f)", plateauStr(a, k).Data(), nPassP[k] / nEvPD)).Data();
+                    tcs.push_back(tc);
+                }
+                if (tcs.empty()) continue;
+                TurnOnOpts o;
+                o.xTitle       = axTitleP[a];
+                o.yTitle       = "Emulated Trigger Efficiency (Signal)";
+                o.refIndex     = 0;
+                o.refShortName = "first";
+                o.spectrum     = hDenP[a];
+                o.processLabel = procLabelP;
+                o.legendHeader = TString::Format("All at 40 kHz; plateau: offline E_{T} from which eff. >= %.2f", subjet_plateau_eff_min_).Data();
+                DrawLRJTurnOn(tcs, o, pDir + TString::Format("turnon_subjetBasedPlateauOpt_40kHz_vs_%s.pdf", axTagP[a]));
+            }
+            _lap(Form("[file %u] plateau-optimized subjet-based", fileIt));
+        }
+
+        // ======= 100%-efficiency offline E_T vs rate =======
+        // Per metric (offline SoftDrop lead. / subl. LRJ E_T; events with both SoftDrop masses > boosted_mass_min_gev_): the
+        // E_T above which every such event passes = the largest E_T among failing ones. Vs rate: the scan's lowest-E_T
+        // subjet-based frontier, the same metric along its max-efficiency frontier, and the E_T-only tagger and gFEX (resim)
+        // lead. / subl. threshold scans. Printout at 40 kHz with the three largest failing E_T per selection.
+        if (plHasSD) {
+            const size_t nEvF = plCat.size();
+            long long nSelF = 0;
+            for (size_t e = 0; e < nEvF; ++e) nSelF += plSDSel[e];
+            const int nF = 7;   // subjet max. eff., subjet lead. / subl. 100% opt., tagger lead. / subl., gFEX lead. / subl.
+            const char* fTag[nF] = { "subjMaxEff", "subjFullEffLead", "subjFullEffSubl", "tagLead", "tagSubl", "gFexLead", "gFexSubl" };
+            const int fCol[nF] = { kP10Brown, kP10Green, kP10Orange, kP10Red, kP10Blue, kP8Pink, kP10Violet };
+            // 40 kHz points: subjet-based max. eff. and lowest 100%-eff. E_T at <= 40 kHz from the scan; E_T-only as elsewhere
+            const FullEffPoint5* fe40[2] = { nullptr, nullptr };
+            for (int m = 0; m < 2; ++m)
+                for (const auto& p : global5.fullEffFrontier[m]) if (p.rate <= 4.0e4) fe40[m] = &p;
+            FixedRateCuts fCuts[3];
+            double fRate[3] = {};
+            {
+                const BestPoint5_EtOnly& bp = global5.bestPoints[2];
+                fCuts[0].subjOn = bp.bestEff > 0.0 || bp.bestRate > 0.0;
+                for (int c = 0; c < 5; ++c) fCuts[0].subj[c] = bp.bestEtCut[c];
+                fRate[0] = bp.bestRate;
+                for (int m = 0; m < 2; ++m) {
+                    fCuts[1 + m].subjOn = fe40[m] != nullptr;
+                    if (!fe40[m]) continue;
+                    for (int c = 0; c < 5; ++c) fCuts[1 + m].subj[c] = fe40[m]->etCut[c];
+                    fRate[1 + m] = fe40[m]->rate;
+                }
+            }
+            const double fThr[nF] = { -1.0, -1.0, -1.0, thr_ET_only_40kHz_p, thr_ET_only_subl_40kHz_p,
+                                      gFEX_Sim_40kHz_Threshold_Leading, gFEX_Sim_40kHz_Threshold_Subleading };
+            const std::vector<double>* fTrig[nF] = { nullptr, nullptr, nullptr, &plTagLead, &plTagSubl, &plGFexLead, &plGFexSubl };
+            bool fOn[nF];
+            for (int k = 0; k < nF; ++k) fOn[k] = (k < 3) ? fCuts[k].subjOn : (std::isfinite(fThr[k]) && fThr[k] >= 0.0);
+            auto passF = [&](int k, size_t e) {
+                if (k >= 3) return (*fTrig[k])[e] >= fThr[k];
+                FixedRateEvent ev;
+                ev.lead = plTagLead[e]; ev.subl = plTagSubl[e]; ev.nLead = plNLead[e]; ev.nSubl = plNSubl[e];
+                return fixedRatePass(5, fCuts[k], ev);
+            };
+            auto top3 = [&](int k, int m) {   // three largest offline E_T among failing selected events; the first is the 100% E_T
+                double t[3] = { -1.0, -1.0, -1.0 };
+                for (size_t e = 0; e < nEvF; ++e) {
+                    if (!plSDSel[e] || plSDEt[m][e] < 0.0 || passF(k, e)) continue;
+                    double x = plSDEt[m][e];
+                    for (int i = 0; i < 3; ++i) if (x > t[i]) std::swap(x, t[i]);
+                }
+                TString s;
+                for (int i = 0; i < 3; ++i) s += TString(i ? "/" : "") + (t[i] >= 0.0 ? TString::Format("%.0f", t[i]) : TString("-"));
+                return s;
+            };
+            const TString fName[nF] = {
+                "Subjet-based, max. eff.", "Subjet-based, lead. 100% opt.", "Subjet-based, subl. 100% opt.",
+                TString::Format("Lead. LRJ: E_T > %.0f GeV", fThr[3]), TString::Format("Subl. LRJ: E_T > %.0f GeV", fThr[4]),
+                TString::Format("gFEX LRJ (lead.): E_T > %.0f GeV", fThr[5]), TString::Format("gFEX LRJ (subl.): E_T > %.0f GeV", fThr[6]) };
+            printf("\n=== [fullEff] pair %u: 100%% eff. offline E_T @ 40 kHz; SoftDrop UFOCSSK LRJs, both m > %.0f GeV: %lld of %zu signal events ===\n",
+                   fileIt, boosted_mass_min_gev_, nSelF, nEvF);
+            printf("  per axis: the three largest offline E_T [GeV] among failing events; the first is where 100%% eff. starts\n");
+            for (int k = 0; k < nF; ++k) {
+                if (!fOn[k]) { printf("  %-34s off\n", fName[k].Data()); continue; }
+                const TString cuts = (k < 3) ? TString::Format("%.0f/%.0f/%.0f/%.0f GeV, %.2f kHz", fCuts[k].subj[0], fCuts[k].subj[2],
+                                                               fCuts[k].subj[3], fCuts[k].subj[4], fRate[k] / 1e3) : TString("");
+                printf("  %-34s %-28s lead. %-18s subl. %s\n", fName[k].Data(), cuts.Data(), top3(k, 0).Data(), top3(k, 1).Data());
+            }
+            for (int m = 0; m < 2; ++m)
+                if (fe40[m]) printf("  scan: lowest %s E_T at <= 40 kHz = %.0f GeV (frontier: %zu points)\n", m ? "subl." : "lead.",
+                                    std::max(0.0, fe40[m]->xEt), global5.fullEffFrontier[m].size());
+
+            const TString fDir = rateVsEffFileDir + "fullEfficiencyEt/";
+            gSystem->mkdir(fDir, true);
+            const double rLo = 1e2, rHi = 3e5;
+            const char* axTagF[2]  = { "offlineLeadSDLRJEt", "offlineSublSDLRJEt" };
+            const char* yTitleF[2] = { "100% eff. above offline lead. LRJ E_{T} [GeV]", "100% eff. above offline subl. LRJ E_{T} [GeV]" };
+            const RateEffOut* fOut[nF] = { nullptr, nullptr, nullptr, &out, &out_subleading, &out_gFEX_Sim_leading, &out_gFEX_Sim_subleading };
+            const char* fCurve[nF] = { "Subjet-based, max. eff. cuts", "Subjet-based, lowest 100% eff. E_{T}", "Subjet-based, lowest 100% eff. E_{T}",
+                                       "Lead. LRJ E_{T}", "Subl. LRJ E_{T}", "gFEX LRJ (lead.) E_{T}", "gFEX LRJ (subl.) E_{T}" };
+            for (int m = 0; m < 2; ++m) {
+                std::vector<TGraph*> gs;
+                std::vector<FittedLegendEntry> leg;
+                double yMaxF = 0.0;
+                auto newGraph = [&](int k) {
+                    auto* g = new TGraph();
+                    g->SetName(TString::Format("gFullEff_%s_%s_%u", fTag[k], axTagF[m], fileIt));
+                    return g;
+                };
+                auto addPoint = [&](TGraph* g, double r, double x) {
+                    g->SetPoint(g->GetN(), r, std::max(0.0, x));
+                    if (r >= rLo && r <= rHi) yMaxF = std::max(yMaxF, x);
+                };
+                auto addGraph = [&](TGraph* g, int k, int style) {
+                    if (g->GetN() == 0) return;
+                    g->SetLineColor(fCol[k]); g->SetLineWidth(2); g->SetLineStyle(style);
+                    gs.push_back(g);
+                    leg.push_back({ g, fCurve[k], "l" });
+                };
+                // Subjet-based, lowest E_T: a step, each value holding until the next point's rate (the scan reaches 100 kHz)
+                {
+                    TGraph* g = newGraph(1 + m);
+                    const auto& fr = global5.fullEffFrontier[m];
+                    for (size_t i = 0; i < fr.size(); ++i) {
+                        addPoint(g, fr[i].rate, fr[i].xEt);
+                        addPoint(g, (i + 1 < fr.size()) ? fr[i + 1].rate : 1.0e5, fr[i].xEt);
+                    }
+                    addGraph(g, 1 + m, 1);   // color of that metric's 40 kHz opt. elsewhere
+                }
+                // Subjet-based, max. efficiency cuts (dashed)
+                {
+                    TGraph* g = newGraph(0);
+                    for (const auto& p : global5.maxEffFullEt[m]) if (p.rate > 0.0) addPoint(g, p.rate, p.xEt);
+                    addGraph(g, 0, 2);
+                }
+                // E_T-only threshold scans: fail = trigger E_T below the threshold bin's lower edge, as the rate histogram
+                for (int k = 3; k < nF; ++k) {
+                    const TH1* hR = fOut[k]->hRate_vsThr;
+                    if (!hR) continue;
+                    const TAxis* ax = hR->GetXaxis();
+                    const int n = ax->GetNbins();
+                    std::vector<double> topF(n + 2, -1.0);   // largest offline E_T per trigger E_T bin
+                    for (size_t e = 0; e < nEvF; ++e) {
+                        if (!plSDSel[e] || plSDEt[m][e] < 0.0) continue;
+                        const int j = std::max(0, std::min(n + 1, ax->FindFixBin((*fTrig[k])[e])));
+                        topF[j] = std::max(topF[j], plSDEt[m][e]);
+                    }
+                    TGraph* g = newGraph(k);
+                    double x = -1.0;   // largest failing E_T at threshold bin kb: events in bins below kb
+                    for (int kb = 1; kb <= n; ++kb) {
+                        x = std::max(x, topF[kb - 1]);
+                        const double r = hR->GetBinContent(kb);
+                        if (r > 0.0) addPoint(g, r, x);
+                    }
+                    g->Sort();
+                    addGraph(g, k, 1);
+                }
+                if (gs.empty()) continue;
+
+                TCanvas cF(TString::Format("cFullEff_%s_%u", axTagF[m], fileIt), "100% eff. E_T vs rate", 700, 600);
+                cF.SetLeftMargin(0.16); cF.SetBottomMargin(0.16); cF.SetTicks(1, 1); cF.SetLogx();
+                const double yTop = std::max(100.0, 1.5 * yMaxF);   // top third for the legend
+                TH1F* frame = cF.DrawFrame(rLo, 0.0, rHi, yTop);
+                SetAxes(frame->GetXaxis(), "Estimated Background Rate [Hz]");
+                SetAxes(frame->GetYaxis(), yTitleF[m]);
+                TLine* l40 = new TLine(4.0e4, 0.0, 4.0e4, yTop);
+                l40->SetLineStyle(2); l40->SetLineColor(kGray + 2); l40->Draw();
+                for (TGraph* g : gs) g->Draw("L");
+                DrawFittedLegend(leg, TString::Format("SoftDrop LRJs, both m > %.0f GeV; 40 kHz dashed", boosted_mass_min_gev_),
+                                 0.0, 0.67, 1.0, 1.0, 0);
+                gPad->RedrawAxis();
+                cF.cd(); DrawATLASLabel(); cF.SaveAs(fDir + TString::Format("fullEffEt_vs_rate_%s.pdf", axTagF[m]));
+            }
+            _lap(Form("[file %u] 100%%-efficiency E_T vs rate", fileIt));
+        }
+
+        // ======= HLT large-R jets behind the 40 kHz L1 seeds =======
+        // L1 at 40 kHz (none, GEP tagger lead. LRJ E_T, GEP subjet-based, gFEX resim lead. LRJ E_T), then each HLT LRJ selection at
+        // the threshold giving hlt_lrj_rate_hz_ for L1 && HLT, solved on the background cache events. Plots in hltLRJ/: HLT LRJ
+        // properties, rate vs HLT threshold, chain rate vs efficiency, chain turn-ons vs offline SoftDrop LRJ E_T, L1 efficiency
+        // vs the HLT quantity, and the lowest offline cuts with chain efficiency >= hlt_ana_trig_eff_min_ next to the L1-only ones
+        // (a perfect HLT, as the L1-only blocks above assume).
+        {
+            const bool hltBackOk = (gLRJState.stage == LRJStage::kPlot) ? (hltCacheOk && fixedRateCacheOk && fixedRateGFexCacheOk)
+                                                                        : (hltLRJTreeBack != nullptr);
+            if (!hltLRJTreeSignal || !hltBackOk || !plHasSD) {
+                std::cerr << "[hltLRJ] pair " << fileIt << ": no "
+                          << (!hltLRJTreeSignal ? "HLT LRJ tree in the signal ntuples"
+                              : !hltBackOk ? "HLT LRJ background inputs (re-run the compute stage)" : "SoftDrop UFOCSSK LRJ trees in the signal file")
+                          << "; skipping the HLT LRJ study\n";
+            } else {
+                const size_t nSigH = plCat.size();
+                const double nSigHD = nSigH > 0 ? (double)nSigH : 1.0;
+                const size_t nBkgH = back_weight_perEvt.size();
+                const std::string procLabelH = ProcessLegendLabel(signalFiles[fileIt].second);
+                const TString hDir = rateVsEffFileDir + "hltLRJ/";
+                gSystem->mkdir(hDir + "properties/", true);
+                const double mH = hlt_lrj_mass_min_gev_;
+                const TString selTag[n_hlt_lrj_sels_]  = { "singleLRJ", TString::Format("singleLRJMass%.0f", mH), TString::Format("diLRJMass%.0f", mH) };
+                const TString selName[n_hlt_lrj_sels_] = { "HLT LRJ", TString::Format("HLT LRJ, m > %.0f GeV", mH),
+                                                           TString::Format("2 HLT LRJs, m > %.0f GeV", mH) };
+                const TString selQty[n_hlt_lrj_sels_]  = { "Leading HLT LRJ E_{T}", TString::Format("Leading HLT LRJ E_{T} (m > %.0f GeV)", mH),
+                                                           TString::Format("Subleading HLT LRJ E_{T} (m > %.0f GeV)", mH) };
+                const int seedCol[n_hlt_l1_seeds_] = { kBlack, kP10Red, kP10Brown, kP8Pink };
+                const int seedMk[n_hlt_l1_seeds_]  = { 20, 23, 29, 43 };
+                auto chainLabel = [&](int s) { return s == 0 ? TString("HLT only") : TString(hlt_l1_seed_name_[s]) + " + HLT"; };
+
+                // L1 seeds: the 40 kHz selections of the blocks above
+                const BestPoint5_EtOnly& subj40H = global5.bestPoints[2];
+                FixedRateCuts subjCutsH;
+                subjCutsH.subjOn = subj40H.bestEff > 0.0 || subj40H.bestRate > 0.0;
+                for (int c = 0; c < 5; ++c) subjCutsH.subj[c] = subj40H.bestEtCut[c];
+                const double l1Thr[n_hlt_l1_seeds_] = { 0.0, thr_ET_only_40kHz_p, -1.0, gFEX_Sim_40kHz_Threshold_Leading };
+                bool l1On[n_hlt_l1_seeds_];
+                for (int s = 0; s < n_hlt_l1_seeds_; ++s)
+                    l1On[s] = (s == 0) || ((s == 2) ? subjCutsH.subjOn : (std::isfinite(l1Thr[s]) && l1Thr[s] >= 0.0));
+                auto l1Pass = [&](int s, double lead, double subl, unsigned int nl, unsigned int ns, double gfex) -> bool {
+                    if (!l1On[s]) return false;
+                    if (s == 1) return lead >= l1Thr[1];
+                    if (s == 3) return gfex >= l1Thr[3];
+                    if (s == 2) {
+                        FixedRateEvent ev;
+                        ev.lead = lead; ev.subl = subl; ev.nLead = nl; ev.nSubl = ns;
+                        return fixedRatePass(5, subjCutsH, ev);
+                    }
+                    return true;
+                };
+
+                // Signal: HLT quantities and L1 decisions per event; nearest HLT LRJ to the leading offline SoftDrop LRJ
+                std::vector<double> sHlt[kNHltLRJVars];
+                for (int v = 0; v < kNHltLRJVars; ++v) sHlt[v].assign(nSigH, hltLRJVarDefault(v));
+                std::vector<char> sL1[n_hlt_l1_seeds_];
+                for (int s = 0; s < n_hlt_l1_seeds_; ++s) sL1[s].assign(nSigH, 0);
+                std::vector<double>*& sdLeadEtaH = useSoftDropOfflineLRJ ? recoAntiKt10LRJLeadingEtaValuesSignal : recoAntiKt10UFOCSSKSDLeadingEtaValuesSignal;
+                std::vector<double>*& sdLeadPhiH = useSoftDropOfflineLRJ ? recoAntiKt10LRJLeadingPhiValuesSignal : recoAntiKt10UFOCSSKSDLeadingPhiValuesSignal;
+                TH1F* hRespEtH = bookTH1F(TString::Format("h_hltLRJ_respEt_%u", fileIt).Data(), "", 60, 0.4, 1.6);
+                TH2F* h2RespH[2] = { bookTH2F(TString::Format("h2_hltLRJ_vsOffline_Et_%u", fileIt).Data(), "", 50, 0.0, 1000.0, 50, 0.0, 1000.0),
+                                     bookTH2F(TString::Format("h2_hltLRJ_vsOffline_Mass_%u", fileIt).Data(), "", 60, 0.0, 300.0, 60, 0.0, 300.0) };
+                long long nRespDen = 0, nRespMatched = 0;
+                for (size_t e = 0; e < nSigH; ++e) {
+                    hltLRJTreeSignal->GetEntry(e);
+                    double hv[kNHltLRJVars];
+                    hltLRJFill(hv, hltLRJEtValuesSignal, hltLRJEtaValuesSignal, hltLRJMassValuesSignal);
+                    for (int v = kHltLeadEt; v <= kHltSublEtMass; ++v) sHlt[v][e] = hv[v];
+                    for (int s = 0; s < n_hlt_l1_seeds_; ++s)
+                        sL1[s][e] = l1Pass(s, plTagLead[e], plTagSubl[e], plNLead[e], plNSubl[e], plGFexLead[e]);
+                    plSDLeadTree->GetEntry(e);
+                    if (offlineSDLeadingEtValuesSignal->empty() || sdLeadEtaH->empty() || sdLeadPhiH->empty()) continue;
+                    const double offEt = offlineSDLeadingEtValuesSignal->at(0);
+                    const double offM  = FirstOrSentinel(offlineSDLeadingMassValuesSignal);
+                    const bool respIn  = offEt > hlt_resp_off_min_et_gev_;
+                    nRespDen += respIn;
+                    double bestDR2 = hlt_match_dr_max_ * hlt_match_dr_max_;
+                    int best = -1;
+                    const size_t nJ = (hltLRJEtValuesSignal && hltLRJEtaValuesSignal && hltLRJPhiValuesSignal)
+                        ? std::min(hltLRJEtValuesSignal->size(), std::min(hltLRJEtaValuesSignal->size(), hltLRJPhiValuesSignal->size())) : 0;
+                    for (size_t j = 0; j < nJ; ++j) {
+                        const double dr2 = calcDeltaR2(sdLeadEtaH->at(0), sdLeadPhiH->at(0), hltLRJEtaValuesSignal->at(j), hltLRJPhiValuesSignal->at(j));
+                        if (dr2 < bestDR2) { bestDR2 = dr2; best = (int)j; }
+                    }
+                    if (best < 0) continue;
+                    const double hEt = hltLRJEtValuesSignal->at(best);
+                    h2RespH[0]->Fill(offEt, hEt);
+                    if (offM >= 0.0 && hltLRJMassValuesSignal && (size_t)best < hltLRJMassValuesSignal->size())
+                        h2RespH[1]->Fill(offM, hltLRJMassValuesSignal->at(best));
+                    if (respIn) { ++nRespMatched; hRespEtH->Fill(hEt / offEt); }
+                }
+
+                // Background: L1 decisions per cache event, and the L1 rates to compare with 40 kHz
+                std::vector<char> bL1[n_hlt_l1_seeds_];
+                double l1RateH[n_hlt_l1_seeds_] = {};
+                for (int s = 0; s < n_hlt_l1_seeds_; ++s) {
+                    bL1[s].assign(nBkgH, 0);
+                    for (size_t e = 0; e < nBkgH; ++e) {
+                        if (back_weight_perEvt[e] == 0.0) continue;
+                        if (!l1Pass(s, back_leadLRJEt_perEvt[e], back_sublLRJEt_perEvt[e], nSubjetsLeadingLRJBack[e],
+                                    nSubjetsSubleadingLRJBack[e], back_gFexSimLeadEt_perEvt[e])) continue;
+                        bL1[s][e] = 1;
+                        l1RateH[s] += back_weight_perEvt[e];
+                    }
+                }
+
+                // ---- HLT budget scan over hlt_lrj_rate_scan_hz_: the nominal rate writes hltLRJ/, the others hltLRJ/rate<N>Hz/ ----
+                // (loop body not re-indented; it closes before the hltLRJ/rateScan/ summary)
+                struct HltScanPoint { double thr[n_hlt_l1_seeds_][n_hlt_lrj_sels_], eff[n_hlt_l1_seeds_][n_hlt_lrj_sels_], acc[n_hlt_l1_seeds_][n_hlt_lrj_sels_]; };
+                const size_t nRatesH = hlt_lrj_rate_scan_hz_.size();
+                std::vector<HltScanPoint> scanH(nRatesH);
+                double scanAccL1[n_hlt_l1_seeds_] = {};
+                for (size_t iR = 0; iR < nRatesH; ++iR) {
+                const double rateH = hlt_lrj_rate_scan_hz_[iR];
+                const double kHzH  = rateH / 1e3;
+                const bool nominalH = std::fabs(rateH - hlt_lrj_rate_hz_) < 1e-6;
+                const TString rDir = nominalH ? hDir : hDir + TString::Format("rate%.0fHz/", rateH);
+                const TString rTag = TString::Format("_r%.0f", rateH);
+                gSystem->mkdir(rDir, true);
+                for (int s = 0; s < n_hlt_l1_seeds_; ++s)
+                    for (int k = 0; k < n_hlt_lrj_sels_; ++k)
+                        scanH[iR].thr[s][k] = scanH[iR].eff[s][k] = scanH[iR].acc[s][k] = std::numeric_limits<double>::quiet_NaN();
+                // HLT thresholds at rateH for L1 && HLT, and the chain efficiency over all signal events
+                double hltThr[n_hlt_l1_seeds_][n_hlt_lrj_sels_], hltRate[n_hlt_l1_seeds_][n_hlt_lrj_sels_];
+                double chainEffAll[n_hlt_l1_seeds_][n_hlt_lrj_sels_];
+                long long hltNMC[n_hlt_l1_seeds_][n_hlt_lrj_sels_];
+                std::vector<std::pair<double, double>> xwH;
+                for (int s = 0; s < n_hlt_l1_seeds_; ++s)
+                    for (int k = 0; k < n_hlt_lrj_sels_; ++k) {
+                        hltThr[s][k]      = std::numeric_limits<double>::quiet_NaN();
+                        hltRate[s][k]     = 0.0;
+                        chainEffAll[s][k] = 0.0;
+                        hltNMC[s][k]      = 0;
+                        if (!l1On[s]) continue;
+                        const std::vector<double>& xb = back_hltLRJ_perEvt[hlt_lrj_sel_var_[k]];
+                        xwH.clear();
+                        for (size_t e = 0; e < nBkgH; ++e)
+                            if (bL1[s][e] && xb[e] > 0.0) xwH.emplace_back(xb[e], back_weight_perEvt[e]);
+                        hltThr[s][k] = HltThrForRate(xwH, rateH, hltRate[s][k]);
+                        for (const auto& p : xwH) {   // sorted by HltThrForRate
+                            if (p.first < hltThr[s][k]) break;
+                            ++hltNMC[s][k];
+                        }
+                        const std::vector<double>& xs = sHlt[hlt_lrj_sel_var_[k]];
+                        long long nPass = 0;
+                        for (size_t e = 0; e < nSigH; ++e) nPass += (sL1[s][e] && xs[e] >= hltThr[s][k]);
+                        chainEffAll[s][k] = nPass / nSigHD;
+                        scanH[iR].thr[s][k] = hltThr[s][k];
+                        scanH[iR].eff[s][k] = chainEffAll[s][k];
+                    }
+                auto chainPass = [&](int s, int k, size_t e) -> bool {
+                    return l1On[s] && sL1[s][e] && sHlt[hlt_lrj_sel_var_[k]][e] >= hltThr[s][k];
+                };
+
+                printf("\n=== [hltLRJ] pair %u: HLT LRJs (AntiKt10 EMPFlow CSSK SoftDrop; E_T = E/cosh(eta)) at %.2f kHz behind the 40 kHz L1 seeds ===\n",
+                       fileIt, kHzH);
+                for (int s = 1; s < n_hlt_l1_seeds_; ++s) {
+                    if (!l1On[s]) { printf("  L1 %-18s off\n", hlt_l1_seed_name_[s]); continue; }
+                    const TString cut = (s == 2) ? TString::Format("cuts %.0f/%.0f/%.0f/%.0f GeV (categories 0/2/3/4)", subjCutsH.subj[0],
+                                                                   subjCutsH.subj[2], subjCutsH.subj[3], subjCutsH.subj[4])
+                                                 : TString::Format("E_T > %.1f GeV", l1Thr[s]);
+                    printf("  L1 %-18s %-44s %.2f kHz on the background cache\n", hlt_l1_seed_name_[s], cut.Data(), l1RateH[s] / 1e3);
+                }
+                printf("  %-24s %-18s %10s %10s %8s %16s\n", "HLT selection", "L1 seed", "thr [GeV]", "rate [Hz]", "bkg MC", "sig. eff. (all)");
+                for (int k = 0; k < n_hlt_lrj_sels_; ++k)
+                    for (int s = 0; s < n_hlt_l1_seeds_; ++s) {
+                        if (!l1On[s]) continue;
+                        printf("  %-24s %-18s %10.0f %10.1f %8lld %16.4f\n", selName[k].Data(), s ? hlt_l1_seed_name_[s] : "none",
+                               hltThr[s][k], hltRate[s][k], hltNMC[s][k], chainEffAll[s][k]);
+                    }
+                if (iR == 0) printf("  HLT LRJ response: %lld of %lld leading offline SoftDrop LRJs with E_T > %.0f GeV have an HLT LRJ within Delta R < %.2f\n",
+                       nRespMatched, nRespDen, hlt_resp_off_min_et_gev_, hlt_match_dr_max_);
+
+                // ---- HLT LRJ properties: signal unit-normalized, background rate-weighted (rate-independent, first rate only) ----
+                if (iR == 0) {
+                    struct HltProp { int var, presentVar, nb; double lo, hi; const char* tag; const char* title; const char* binW; };
+                    const HltProp props[6] = {
+                        { kHltLeadEt,   kHltLeadEt, 50,  0.0, 1000.0, "leadEt",   "Leading HLT LRJ E_{T} [GeV]",    "20 GeV" },
+                        { kHltSublEt,   kHltSublEt, 50,  0.0, 1000.0, "sublEt",   "Subleading HLT LRJ E_{T} [GeV]", "20 GeV" },
+                        { kHltLeadMass, kHltLeadEt, 60,  0.0,  300.0, "leadMass", "Leading HLT LRJ Mass [GeV]",     "5 GeV" },
+                        { kHltSublMass, kHltSublEt, 60,  0.0,  300.0, "sublMass", "Subleading HLT LRJ Mass [GeV]",  "5 GeV" },
+                        { kHltLeadEta,  kHltLeadEt, 50, -5.0,    5.0, "leadEta",  "Leading HLT LRJ eta",            "0.2" },
+                        { kHltSublEta,  kHltSublEt, 50, -5.0,    5.0, "sublEta",  "Subleading HLT LRJ eta",         "0.2" } };
+                    for (const HltProp& p : props)
+                        for (int smp = 0; smp < 2; ++smp) {   // 0 signal, 1 background
+                            const char* smpTag = smp ? "back" : "sig";
+                            TH1F* h = bookTH1F(TString::Format("h_hltLRJ_%s_%s_%u", smpTag, p.tag, fileIt).Data(), "", p.nb, p.lo, p.hi);
+                            if (smp == 0) {
+                                for (size_t e = 0; e < nSigH; ++e) if (sHlt[p.presentVar][e] > 0.0) h->Fill(sHlt[p.var][e]);
+                                NormalizeToUnitArea(h);
+                            } else {
+                                const std::vector<double>& x       = back_hltLRJ_perEvt[p.var];
+                                const std::vector<double>& present = back_hltLRJ_perEvt[p.presentVar];
+                                for (size_t e = 0; e < nBkgH; ++e)
+                                    if (back_weight_perEvt[e] != 0.0 && present[e] > 0.0) h->Fill(x[e], back_weight_perEvt[e]);
+                            }
+                            if (h->GetEntries() <= 0) continue;
+                            TCanvas c(TString::Format("cHltProp_%s_%s_%u", smpTag, p.tag, fileIt), "", 700, 600);
+                            c.SetLeftMargin(0.16); c.SetBottomMargin(0.16); c.SetTicks(1, 1);
+                            h->SetStats(0);
+                            h->SetLineColor(smp ? kP10Red : kP10Blue); h->SetLineWidth(2);
+                            SetAxes(h->GetXaxis(), p.title);
+                            SetAxes(h->GetYaxis(), TString::Format(smp ? "Rate [Hz] / %s" : "Fraction of Events / %s", p.binW).Data());
+                            if (smp) {
+                                double minPos = 0.0;
+                                for (int b = 1; b <= h->GetNbinsX(); ++b) {
+                                    const double y = h->GetBinContent(b);
+                                    if (y > 0.0 && (minPos <= 0.0 || y < minPos)) minPos = y;
+                                }
+                                c.SetLogy();
+                                h->SetMinimum(0.5 * minPos);
+                                h->SetMaximum(50.0 * h->GetMaximum());
+                            } else {
+                                h->SetMinimum(0.0);
+                                h->SetMaximum(1.35 * h->GetMaximum());
+                            }
+                            h->Draw("HIST");
+                            TLatex t; t.SetNDC(); t.SetTextFont(42); t.SetTextSize(0.035); t.SetTextAlign(31);
+                            t.DrawLatex(0.92, 0.80, smp ? "QCD Dijet (JZ0-9)" : procLabelH.c_str());
+                            c.cd(); DrawATLASLabel();
+                            c.SaveAs(hDir + TString::Format("properties/%s_hltLRJ_%s.pdf", smpTag, p.tag));
+                        }
+
+                    // Matched HLT LRJ response
+                    if (hRespEtH->GetEntries() > 0) {
+                        NormalizeToUnitArea(hRespEtH);
+                        TCanvas c(TString::Format("cHltResp_%u", fileIt), "", 700, 600);
+                        c.SetLeftMargin(0.16); c.SetBottomMargin(0.16); c.SetTicks(1, 1);
+                        hRespEtH->SetStats(0);
+                        hRespEtH->SetLineColor(kP10Blue); hRespEtH->SetLineWidth(2);
+                        SetAxes(hRespEtH->GetXaxis(), "HLT LRJ E_{T} / Offline SoftDrop LRJ E_{T}");
+                        SetAxes(hRespEtH->GetYaxis(), "Fraction of Jets / 0.02");
+                        hRespEtH->SetMinimum(0.0);
+                        hRespEtH->SetMaximum(1.35 * hRespEtH->GetMaximum());
+                        hRespEtH->Draw("HIST");
+                        TLatex t; t.SetNDC(); t.SetTextFont(42); t.SetTextSize(0.032); t.SetTextAlign(31);
+                        t.DrawLatex(0.92, 0.80, procLabelH.c_str());
+                        t.DrawLatex(0.92, 0.75, TString::Format("Leading offline SoftDrop LRJ E_{T} > %.0f GeV, Delta R < %.2f",
+                                                                hlt_resp_off_min_et_gev_, hlt_match_dr_max_));
+                        t.DrawLatex(0.92, 0.70, TString::Format("Mean %.3f, RMS %.3f", hRespEtH->GetMean(), hRespEtH->GetRMS()));
+                        c.cd(); DrawATLASLabel();
+                        c.SaveAs(hDir + "properties/sig_hltLRJ_EtResponse_vs_offlineLeadSDLRJ.pdf");
+                    }
+                    const char* q2Tag[2] = { "Et", "Mass" };
+                    const char* q2X[2]   = { "Offline Leading SoftDrop LRJ E_{T} [GeV]", "Offline Leading SoftDrop LRJ Mass [GeV]" };
+                    const char* q2Y[2]   = { "Matched HLT LRJ E_{T} [GeV]", "Matched HLT LRJ Mass [GeV]" };
+                    for (int q = 0; q < 2; ++q) {
+                        TH2F* h2 = h2RespH[q];
+                        if (h2->GetEntries() <= 0) continue;
+                        TCanvas c(TString::Format("cHltResp2D_%s_%u", q2Tag[q], fileIt), "", 700, 600);
+                        c.SetLeftMargin(0.16); c.SetBottomMargin(0.16); c.SetRightMargin(0.16); c.SetTicks(1, 1); c.SetLogz();
+                        gStyle->SetPalette(1);
+                        h2->SetStats(0);
+                        SetAxes(h2->GetXaxis(), q2X[q]);
+                        SetAxes(h2->GetYaxis(), q2Y[q]);
+                        h2->Draw("COLZ");
+                        TLatex t; t.SetNDC(); t.SetTextFont(42); t.SetTextSize(0.032); t.SetTextAlign(13);
+                        t.DrawLatex(0.20, 0.82, procLabelH.c_str());
+                        c.cd(); DrawATLASLabel();
+                        c.SaveAs(hDir + TString::Format("properties/sig_hltLRJ_vs_offlineLeadSDLRJ_%s2D.pdf", q2Tag[q]));
+                    }
+                }
+
+                // ---- Per whole-GeV HLT threshold t: L1 && HLT background rate and passing signal events (x >= t) ----
+                const int nbH = 1500;
+                std::vector<double> cumRate[n_hlt_l1_seeds_][n_hlt_lrj_sels_], cumSig[n_hlt_l1_seeds_][n_hlt_lrj_sels_];
+                for (int s = 0; s < n_hlt_l1_seeds_; ++s)
+                    for (int k = 0; k < n_hlt_lrj_sels_; ++k) {
+                        if (!l1On[s]) continue;
+                        std::vector<double>& R = cumRate[s][k];
+                        std::vector<double>& S = cumSig[s][k];
+                        R.assign(nbH + 1, 0.0);
+                        S.assign(nbH + 1, 0.0);
+                        const std::vector<double>& xb = back_hltLRJ_perEvt[hlt_lrj_sel_var_[k]];
+                        const std::vector<double>& xs = sHlt[hlt_lrj_sel_var_[k]];
+                        for (size_t e = 0; e < nBkgH; ++e)
+                            if (bL1[s][e] && xb[e] > 0.0) R[std::min(nbH, (int)std::floor(xb[e]))] += back_weight_perEvt[e];
+                        for (size_t e = 0; e < nSigH; ++e)
+                            if (sL1[s][e] && xs[e] > 0.0) S[std::min(nbH, (int)std::floor(xs[e]))] += 1.0;
+                        for (int t = nbH - 1; t >= 0; --t) { R[t] += R[t + 1]; S[t] += S[t + 1]; }
+                    }
+
+                // Rate vs HLT threshold per L1 seed
+                for (int k = 0; k < n_hlt_lrj_sels_; ++k) {
+                    const int tLo = 100, tHi = 1000;
+                    double yHi = 10.0 * rateH;
+                    for (int s = 0; s < n_hlt_l1_seeds_; ++s) if (l1On[s]) yHi = std::max(yHi, 3.0 * cumRate[s][k][tLo]);
+                    TCanvas c(TString::Format("cHltRateThr_%s_%u", selTag[k].Data(), fileIt) + rTag, "", 700, 600);
+                    c.SetLeftMargin(0.16); c.SetBottomMargin(0.16); c.SetTicks(1, 1); c.SetLogy();
+                    TH1F* frame = c.DrawFrame(tLo, 1.0, tHi, yHi);
+                    SetAxes(frame->GetXaxis(), (selQty[k] + " threshold [GeV]").Data());
+                    SetAxes(frame->GetYaxis(), "Estimated Background Rate [Hz]");
+                    TLine* lR = new TLine(tLo, rateH, tHi, rateH);
+                    lR->SetLineStyle(2); lR->SetLineColor(kGray + 2); lR->Draw();
+                    std::vector<FittedLegendEntry> leg;
+                    for (int s = 0; s < n_hlt_l1_seeds_; ++s) {
+                        if (!l1On[s]) continue;
+                        auto* g = new TGraph();
+                        g->SetName(TString::Format("gHltRateThr_%s_%s_%u", hlt_l1_seed_tag_[s], selTag[k].Data(), fileIt) + rTag);
+                        for (int t = tLo; t <= tHi; ++t) if (cumRate[s][k][t] > 0.0) g->SetPoint(g->GetN(), t, cumRate[s][k][t]);
+                        if (g->GetN() == 0) continue;
+                        g->SetLineColor(seedCol[s]); g->SetLineWidth(2);
+                        g->Draw("L");
+                        leg.push_back({ g, TString::Format("%s: %.0f GeV", s ? hlt_l1_seed_name_[s] : "No L1", hltThr[s][k]), "l" });
+                    }
+                    DrawFittedLegend(leg, selName[k] + TString::Format("; threshold at %.1f kHz (dashed), L1 at 40 kHz", kHzH),
+                                     0.35, 0.62, 1.0, 1.0, 1);
+                    gPad->RedrawAxis();
+                    c.cd(); DrawATLASLabel();
+                    c.SaveAs(rDir + TString::Format("rate_vs_hltThr_%s.pdf", selTag[k].Data()));
+                }
+
+                // Chain rate vs signal efficiency as the HLT threshold scans; markers at rateH
+                for (int k = 0; k < n_hlt_lrj_sels_; ++k) {
+                    double effMax = 0.0;
+                    for (int s = 0; s < n_hlt_l1_seeds_; ++s) if (l1On[s]) effMax = std::max(effMax, cumSig[s][k][0] / nSigHD);
+                    const double xHiE = std::max(0.05, 1.1 * effMax), yLo = 1e1, yHi = 3e5;
+                    TCanvas c(TString::Format("cHltRateEff_%s_%u", selTag[k].Data(), fileIt) + rTag, "", 700, 600);
+                    c.SetLeftMargin(0.16); c.SetBottomMargin(0.16); c.SetTicks(1, 1); c.SetLogy();
+                    TH1F* frame = c.DrawFrame(0.0, yLo, xHiE, yHi);
+                    SetAxes(frame->GetXaxis(), "Signal Efficiency (L1 + HLT)");
+                    SetAxes(frame->GetYaxis(), "Estimated Background Rate [Hz]");
+                    TLine* lR = new TLine(0.0, rateH, xHiE, rateH);
+                    lR->SetLineStyle(2); lR->SetLineColor(kGray + 2); lR->Draw();
+                    std::vector<FittedLegendEntry> leg;
+                    for (int s = 0; s < n_hlt_l1_seeds_; ++s) {
+                        if (!l1On[s]) continue;
+                        auto* g = new TGraph();
+                        g->SetName(TString::Format("gHltRateEff_%s_%s_%u", hlt_l1_seed_tag_[s], selTag[k].Data(), fileIt) + rTag);
+                        for (int t = 0; t <= nbH; ++t) if (cumRate[s][k][t] > 0.0) g->SetPoint(g->GetN(), cumSig[s][k][t] / nSigHD, cumRate[s][k][t]);
+                        if (g->GetN() == 0) continue;
+                        g->SetLineColor(seedCol[s]); g->SetLineWidth(2);
+                        g->Draw("L");
+                        auto* p = new TGraph(1);
+                        p->SetName(TString::Format("gHltRateEffOp_%s_%s_%u", hlt_l1_seed_tag_[s], selTag[k].Data(), fileIt) + rTag);
+                        p->SetPoint(0, chainEffAll[s][k], hltRate[s][k]);
+                        p->SetMarkerColor(seedCol[s]); p->SetMarkerStyle(seedMk[s]); p->SetMarkerSize(1.8);
+                        p->SetLineColor(seedCol[s]); p->SetLineWidth(2);
+                        p->Draw("P");
+                        leg.push_back({ p, TString::Format("%s: E_{T} > %.0f GeV (eff. %.3f)", chainLabel(s).Data(), hltThr[s][k], chainEffAll[s][k]), "lp" });
+                    }
+                    DrawFittedLegend(leg, selName[k] + TString::Format(" at %.1f kHz (dashed); L1 at 40 kHz", kHzH), 0.30, 0.0, 1.0, 0.40, 1);
+                    gPad->RedrawAxis();
+                    c.cd(); DrawATLASLabel();
+                    c.SaveAs(rDir + TString::Format("rate_vs_eff_%s.pdf", selTag[k].Data()));
+                }
+
+                // ---- Chain turn-ons vs offline SoftDrop LRJ E_T (2 SoftDrop LRJs, both m > boosted_mass_min_gev_) ----
+                const char* axTagH[2]   = { "offlineLeadSDLRJEt", "offlineSublSDLRJEt" };
+                const char* axTitleH[2] = { "Offline Leading SoftDrop LRJ E_{T} [GeV]", "Offline Subleading SoftDrop LRJ E_{T} [GeV]" };
+                TH1F* hDenH[2];
+                for (int a = 0; a < 2; ++a) {
+                    hDenH[a] = bookTH1F((TString::Format("h_hltLRJ_den_%s_%u", axTagH[a], fileIt) + rTag).Data(), "", 100, 0.0, 1000.0);
+                    for (size_t e = 0; e < nSigH; ++e) if (plSDSel[e] && plSDEt[a][e] >= 0.0) hDenH[a]->Fill(plSDEt[a][e]);
+                }
+                for (int k = 0; k < n_hlt_lrj_sels_; ++k)
+                    for (int a = 0; a < 2; ++a) {
+                        if (hDenH[a]->GetEntries() <= 0) continue;
+                        std::vector<TurnOnCurve> tcs;
+                        int ref = -1;
+                        for (int s = 0; s < n_hlt_l1_seeds_; ++s) {
+                            if (!l1On[s]) continue;
+                            TH1F* num = bookTH1F((TString::Format("h_hltLRJ_num_%s_%s_%s_%u", hlt_l1_seed_tag_[s], selTag[k].Data(), axTagH[a], fileIt) + rTag).Data(),
+                                                 "", 100, 0.0, 1000.0);
+                            for (size_t e = 0; e < nSigH; ++e)
+                                if (plSDSel[e] && plSDEt[a][e] >= 0.0 && chainPass(s, k, e)) num->Fill(plSDEt[a][e]);
+                            TH1F* eff = (TH1F*)num->Clone(TString::Format("h_hltLRJ_eff_%s_%s_%s_%u", hlt_l1_seed_tag_[s], selTag[k].Data(), axTagH[a], fileIt) + rTag);
+                            eff->Divide(num, hDenH[a], 1.0, 1.0, "B");
+                            eff->SetLineColor(seedCol[s]); eff->SetMarkerColor(seedCol[s]); eff->SetMarkerStyle(seedMk[s]);
+                            eff->SetMarkerSize(1.0); eff->SetLineWidth(2);
+                            TurnOnCurve tc;
+                            tc.h = eff; tc.color = seedCol[s]; tc.marker = seedMk[s];
+                            tc.label = (chainLabel(s) + TString::Format(": E_{T} > %.0f GeV (eff. %.3f)", hltThr[s][k], chainEffAll[s][k])).Data();
+                            if (s == 3) ref = (int)tcs.size();
+                            tcs.push_back(tc);
+                        }
+                        if (tcs.empty()) continue;
+                        TurnOnOpts o;
+                        o.xTitle        = axTitleH[a];
+                        o.yTitle        = "Emulated Trigger Efficiency (Signal)";
+                        o.refIndex      = ref >= 0 ? ref : 0;
+                        o.refShortName  = ref >= 0 ? "gFEX LRJ + HLT" : "first";
+                        o.spectrum      = hDenH[a];
+                        o.spectrumLabel = TString::Format("Offline: 2 SoftDrop LRJs, m > %.0f GeV", boosted_mass_min_gev_).Data();
+                        o.processLabel  = procLabelH;
+                        o.legendHeader  = (selName[k] + TString::Format(" at %.1f kHz, L1 at 40 kHz; eff. over all signal events", kHzH)).Data();
+                        DrawLRJTurnOn(tcs, o, rDir + TString::Format("turnon_%s_vs_%s.pdf", selTag[k].Data(), axTagH[a]), 1000.0);
+                    }
+
+                // ---- L1 efficiency vs the HLT quantity (signal events where it exists) ----
+                for (int k = 0; k < n_hlt_lrj_sels_; ++k) {
+                    const std::vector<double>& xs = sHlt[hlt_lrj_sel_var_[k]];
+                    TH1F* den = bookTH1F((TString::Format("h_hltLRJ_l1den_%s_%u", selTag[k].Data(), fileIt) + rTag).Data(), "", 100, 0.0, 1000.0);
+                    for (size_t e = 0; e < nSigH; ++e) if (xs[e] > 0.0) den->Fill(xs[e]);
+                    if (den->GetEntries() <= 0) continue;
+                    std::vector<TurnOnCurve> tcs;
+                    int ref = -1;
+                    for (int s = 1; s < n_hlt_l1_seeds_; ++s) {
+                        if (!l1On[s]) continue;
+                        TH1F* num = bookTH1F((TString::Format("h_hltLRJ_l1num_%s_%s_%u", hlt_l1_seed_tag_[s], selTag[k].Data(), fileIt) + rTag).Data(),
+                                             "", 100, 0.0, 1000.0);
+                        for (size_t e = 0; e < nSigH; ++e) if (xs[e] > 0.0 && sL1[s][e]) num->Fill(xs[e]);
+                        TH1F* eff = (TH1F*)num->Clone(TString::Format("h_hltLRJ_l1eff_%s_%s_%u", hlt_l1_seed_tag_[s], selTag[k].Data(), fileIt) + rTag);
+                        eff->Divide(num, den, 1.0, 1.0, "B");
+                        eff->SetLineColor(seedCol[s]); eff->SetMarkerColor(seedCol[s]); eff->SetMarkerStyle(seedMk[s]);
+                        eff->SetMarkerSize(1.0); eff->SetLineWidth(2);
+                        TurnOnCurve tc;
+                        tc.h = eff; tc.color = seedCol[s]; tc.marker = seedMk[s];
+                        tc.label = TString::Format("%s (HLT threshold %.0f GeV)", hlt_l1_seed_name_[s], hltThr[s][k]).Data();
+                        if (s == 3) ref = (int)tcs.size();
+                        tcs.push_back(tc);
+                    }
+                    if (tcs.empty()) continue;
+                    TurnOnOpts o;
+                    o.xTitle        = (selQty[k] + " [GeV]").Data();
+                    o.yTitle        = "L1 Efficiency (Signal)";
+                    o.refIndex      = ref >= 0 ? ref : 0;
+                    o.refShortName  = ref >= 0 ? "gFEX LRJ" : "first";
+                    o.spectrum      = den;
+                    o.spectrumLabel = "Signal events";
+                    o.processLabel  = procLabelH;
+                    o.legendHeader  = TString::Format("L1 at 40 kHz; HLT thresholds (%s) at %.1f kHz", selName[k].Data(), kHzH).Data();
+                    DrawLRJTurnOn(tcs, o, rDir + TString::Format("l1Eff_vs_%s.pdf", selTag[k].Data()), 1000.0);
+                }
+
+                // ---- Lowest offline cuts with chain efficiency >= hlt_ana_trig_eff_min_ ----
+                auto frontierOf = [&](const std::vector<char>& pass) {
+                    return HltOfflineCutFrontier(plSDEt[0], plSDEt[1], plSDSel, pass, hlt_ana_grid_min_gev_, hlt_ana_grid_max_gev_,
+                                                 hlt_ana_grid_step_gev_, hlt_ana_trig_eff_min_, hlt_ana_min_events_);
+                };
+                // Chain efficiency over the boosted selection of the block above, for reference
+                std::vector<char> boostedSelH(nSigH, 0);
+                double nBoostedH = 0.0;
+                for (size_t e = 0; e < nSigH; ++e) {
+                    boostedSelH[e] = plSDSel[e] && plSDEt[0][e] > boosted_lead_et_min_gev_ && plSDEt[1][e] > boosted_subl_et_min_gev_;
+                    nBoostedH += boostedSelH[e];
+                }
+                auto frontierPrint = [&](const TString& name, const HltCutFrontier& f, const std::vector<char>& pass) {
+                    double nPassBoosted = 0.0;
+                    for (size_t e = 0; e < nSigH; ++e) nPassBoosted += (boostedSelH[e] && pass[e]);
+                    int iRef = -1;
+                    for (size_t i = 0; i < f.subl.size(); ++i) if (std::fabs(f.subl[i] - boosted_subl_et_min_gev_) < 1e-6) iRef = (int)i;
+                    const TString atRef      = iRef >= 0 ? TString::Format("%.0f", f.lead[iRef]) : TString("none");
+                    const TString effBoosted = nBoostedH > 0.0 ? TString::Format("%.4f", nPassBoosted / nBoostedH) : TString("-");
+                    const TString bestStr    = f.best < 0 ? TString("none")
+                        : TString::Format("%.0f/%.0f GeV, eff. %.4f, acc. %.4f", f.lead[f.best], f.subl[f.best],
+                                          f.nPass[f.best] / f.nOff[f.best], f.nPass[f.best] / nSigHD);
+                    printf("    %-44s best %-42s | lead. at subl. > %.0f: %-5s | eff. on %.0f/%.0f: %s\n", name.Data(), bestStr.Data(),
+                           boosted_subl_et_min_gev_, atRef.Data(), boosted_lead_et_min_gev_, boosted_subl_et_min_gev_, effBoosted.Data());
+                };
+                printf("  Lowest offline cuts with chain eff. >= %.2f: SoftDrop UFOCSSK lead. > A, subl. > B, both m > %.0f GeV; %.0f GeV grid,"
+                       " >= %.0f offline events per point; best = most signal passing (acc. over all signal events)\n",
+                       hlt_ana_trig_eff_min_, boosted_mass_min_gev_, hlt_ana_grid_step_gev_, hlt_ana_min_events_);
+                HltCutFrontier frL1[n_hlt_l1_seeds_];
+                for (int s = 1; s < n_hlt_l1_seeds_; ++s) {
+                    if (!l1On[s]) continue;
+                    frL1[s] = frontierOf(sL1[s]);
+                    scanAccL1[s] = frL1[s].best >= 0 ? frL1[s].nPass[frL1[s].best] / nSigHD : 0.0;
+                    frontierPrint(TString(hlt_l1_seed_name_[s]) + " only (perfect HLT)", frL1[s], sL1[s]);
+                }
+                for (int k = 0; k < n_hlt_lrj_sels_; ++k) {
+                    HltCutFrontier frCh[n_hlt_l1_seeds_];
+                    std::vector<char> passCh(nSigH, 0);
+                    for (int s = 0; s < n_hlt_l1_seeds_; ++s) {
+                        if (!l1On[s]) continue;
+                        for (size_t e = 0; e < nSigH; ++e) passCh[e] = chainPass(s, k, e);
+                        frCh[s] = frontierOf(passCh);
+                        frontierPrint(chainLabel(s) + ", " + selName[k], frCh[s], passCh);
+                        scanH[iR].acc[s][k] = frCh[s].best >= 0 ? frCh[s].nPass[frCh[s].best] / nSigHD : 0.0;
+                    }
+
+                    // Frontier: lowest leading cut per subleading cut; chains solid (marker at the most-signal point), L1 only dashed
+                    double xHiF = 300.0, yHiF = boosted_lead_et_min_gev_;
+                    for (int s = 0; s < n_hlt_l1_seeds_; ++s)
+                        for (const HltCutFrontier* f : { &frCh[s], &frL1[s] })
+                            for (size_t i = 0; i < f->subl.size(); ++i) {
+                                xHiF = std::max(xHiF, f->subl[i] + 50.0);
+                                yHiF = std::max(yHiF, f->lead[i]);
+                            }
+                    xHiF = std::max(xHiF, boosted_subl_et_min_gev_ + 50.0);
+                    yHiF *= 1.6;   // top band for the legend
+                    const double loF = hlt_ana_grid_min_gev_;
+                    TCanvas c(TString::Format("cHltAnaCuts_%s_%u", selTag[k].Data(), fileIt) + rTag, "", 700, 600);
+                    c.SetLeftMargin(0.16); c.SetBottomMargin(0.16); c.SetTicks(1, 1);
+                    TH1F* frame = c.DrawFrame(loF, loF, xHiF, yHiF);
+                    SetAxes(frame->GetXaxis(), "Offline Subleading SoftDrop LRJ E_{T} Cut [GeV]");
+                    SetAxes(frame->GetYaxis(), "Lowest Offline Leading SoftDrop LRJ E_{T} Cut [GeV]");
+                    TLine* diag = new TLine(loF, loF, std::min(xHiF, yHiF), std::min(xHiF, yHiF));   // lead. >= subl.
+                    diag->SetLineStyle(3); diag->SetLineColor(kGray + 2); diag->Draw();
+                    std::vector<FittedLegendEntry> leg;
+                    for (int s = 0; s < n_hlt_l1_seeds_; ++s) {
+                        const HltCutFrontier& f = frCh[s];
+                        if (!l1On[s] || f.subl.empty()) continue;
+                        auto* g = new TGraph((int)f.subl.size(), f.subl.data(), f.lead.data());
+                        g->SetName(TString::Format("gHltAnaCuts_%s_%s_%u", hlt_l1_seed_tag_[s], selTag[k].Data(), fileIt) + rTag);
+                        g->SetLineColor(seedCol[s]); g->SetLineWidth(2);
+                        g->Draw("L");
+                        auto* p = new TGraph(1);
+                        p->SetName(TString::Format("gHltAnaCutsBest_%s_%s_%u", hlt_l1_seed_tag_[s], selTag[k].Data(), fileIt) + rTag);
+                        p->SetPoint(0, f.subl[f.best], f.lead[f.best]);
+                        p->SetMarkerColor(seedCol[s]); p->SetMarkerStyle(seedMk[s]); p->SetMarkerSize(1.8);
+                        p->SetLineColor(seedCol[s]); p->SetLineWidth(2);
+                        p->Draw("P");
+                        leg.push_back({ p, TString::Format("%s: %.0f/%.0f GeV (acc. %.3f)", chainLabel(s).Data(), f.lead[f.best], f.subl[f.best],
+                                                           f.nPass[f.best] / nSigHD), "lp" });
+                    }
+                    for (int s = 1; s < n_hlt_l1_seeds_; ++s) {
+                        const HltCutFrontier& f = frL1[s];
+                        if (!l1On[s] || f.subl.empty()) continue;
+                        auto* g = new TGraph((int)f.subl.size(), f.subl.data(), f.lead.data());
+                        g->SetName(TString::Format("gHltAnaCutsL1_%s_%s_%u", hlt_l1_seed_tag_[s], selTag[k].Data(), fileIt) + rTag);
+                        g->SetLineColor(seedCol[s]); g->SetLineWidth(2); g->SetLineStyle(2);
+                        g->Draw("L");
+                        leg.push_back({ g, TString::Format("%s only, perfect HLT: %.0f/%.0f GeV", hlt_l1_seed_name_[s], f.lead[f.best], f.subl[f.best]), "l" });
+                    }
+                    auto* pBoosted = new TGraph(1);
+                    pBoosted->SetName(TString::Format("gHltAnaCutsBoosted_%s_%u", selTag[k].Data(), fileIt) + rTag);
+                    pBoosted->SetPoint(0, boosted_subl_et_min_gev_, boosted_lead_et_min_gev_);
+                    pBoosted->SetMarkerStyle(30); pBoosted->SetMarkerSize(2.2); pBoosted->SetMarkerColor(kGray + 2);
+                    pBoosted->Draw("P");
+                    leg.push_back({ pBoosted, TString::Format("Boosted selection: %.0f/%.0f GeV", boosted_lead_et_min_gev_, boosted_subl_et_min_gev_), "p" });
+                    DrawFittedLegend(leg, selName[k] + TString::Format(" at %.1f kHz: lowest cuts with chain eff. >= %.0f%%", kHzH,
+                                                                       100.0 * hlt_ana_trig_eff_min_), 0.0, 0.62, 1.0, 1.0, 0);
+                    gPad->RedrawAxis();
+                    c.cd(); DrawATLASLabel();
+                    c.SaveAs(rDir + TString::Format("analysisCuts_%s_chainEff%.0f.pdf", selTag[k].Data(), 100.0 * hlt_ana_trig_eff_min_));
+                }
+                }   // ---- end of the HLT budget scan loop ----
+
+                // ---- HLT budget scan summary: best acceptance (chain eff. >= hlt_ana_trig_eff_min_) vs HLT rate, in hltLRJ/rateScan/ ----
+                if (nRatesH > 1) {
+                    gSystem->mkdir(hDir + "rateScan/", true);
+                    printf("\n=== [hltLRJ] pair %u: HLT budget scan, L1 at 40 kHz; per chain: HLT thr [GeV] / chain eff. (all signal) / best acc. at chain eff. >= %.2f ===\n",
+                           fileIt, hlt_ana_trig_eff_min_);
+                    for (int k = 0; k < n_hlt_lrj_sels_; ++k) {
+                        printf("  %s\n    %-10s", selName[k].Data(), "rate");
+                        for (int s = 0; s < n_hlt_l1_seeds_; ++s) if (l1On[s]) printf(" %30s", chainLabel(s).Data());
+                        printf("\n");
+                        for (size_t iR = 0; iR < nRatesH; ++iR) {
+                            printf("    %6.1f kHz", hlt_lrj_rate_scan_hz_[iR] / 1e3);
+                            for (int s = 0; s < n_hlt_l1_seeds_; ++s)
+                                if (l1On[s]) printf(" %30s", TString::Format("%.0f / %.4f / %.4f", scanH[iR].thr[s][k], scanH[iR].eff[s][k], scanH[iR].acc[s][k]).Data());
+                            printf("\n");
+                        }
+                        printf("    %-10s", "perfect");
+                        for (int s = 0; s < n_hlt_l1_seeds_; ++s)
+                            if (l1On[s]) printf(" %30s", s ? TString::Format("acc. %.4f", scanAccL1[s]).Data() : "-");
+                        printf("\n");
+
+                        // Acceptance vs HLT rate per chain; the L1-only (perfect HLT) acceptance dashed
+                        double yHiS = 0.0;
+                        for (int s = 0; s < n_hlt_l1_seeds_; ++s) {
+                            if (!l1On[s]) continue;
+                            if (s) yHiS = std::max(yHiS, scanAccL1[s]);
+                            for (size_t iR = 0; iR < nRatesH; ++iR) if (std::isfinite(scanH[iR].acc[s][k])) yHiS = std::max(yHiS, scanH[iR].acc[s][k]);
+                        }
+                        const double xLoS = 0.7 * hlt_lrj_rate_scan_hz_.front() / 1e3, xHiS = 1.4 * hlt_lrj_rate_scan_hz_.back() / 1e3;
+                        TCanvas c(TString::Format("cHltRateScan_%s_%u", selTag[k].Data(), fileIt), "", 700, 600);
+                        c.SetLeftMargin(0.16); c.SetBottomMargin(0.16); c.SetTicks(1, 1); c.SetLogx();
+                        TH1F* frame = c.DrawFrame(xLoS, 0.0, xHiS, std::max(0.01, 1.6 * yHiS));
+                        SetAxes(frame->GetXaxis(), "HLT LRJ Rate Allocation [kHz]");
+                        SetAxes(frame->GetYaxis(), TString::Format("Signal Acceptance (chain eff. >= %.0f%%)", 100.0 * hlt_ana_trig_eff_min_).Data());
+                        std::vector<FittedLegendEntry> leg;
+                        for (int s = 0; s < n_hlt_l1_seeds_; ++s) {
+                            if (!l1On[s]) continue;
+                            auto* g = new TGraph();
+                            g->SetName(TString::Format("gHltRateScan_%s_%s_%u", hlt_l1_seed_tag_[s], selTag[k].Data(), fileIt));
+                            for (size_t iR = 0; iR < nRatesH; ++iR)
+                                if (std::isfinite(scanH[iR].acc[s][k])) g->SetPoint(g->GetN(), hlt_lrj_rate_scan_hz_[iR] / 1e3, scanH[iR].acc[s][k]);
+                            if (g->GetN() == 0) continue;
+                            g->SetLineColor(seedCol[s]); g->SetMarkerColor(seedCol[s]); g->SetMarkerStyle(seedMk[s]);
+                            g->SetMarkerSize(1.5); g->SetLineWidth(2);
+                            g->Draw("LP");
+                            leg.push_back({ g, chainLabel(s), "lp" });
+                        }
+                        for (int s = 1; s < n_hlt_l1_seeds_; ++s) {
+                            if (!l1On[s] || scanAccL1[s] <= 0.0) continue;
+                            TLine* l = new TLine(xLoS, scanAccL1[s], xHiS, scanAccL1[s]);
+                            l->SetLineColor(seedCol[s]); l->SetLineStyle(2); l->SetLineWidth(2);
+                            l->Draw();
+                            leg.push_back({ l, TString::Format("%s only, perfect HLT", hlt_l1_seed_name_[s]), "l" });
+                        }
+                        DrawFittedLegend(leg, selName[k] + "; L1 at 40 kHz", 0.0, 0.62, 1.0, 1.0, 0);
+                        gPad->RedrawAxis();
+                        c.cd(); DrawATLASLabel();
+                        c.SaveAs(hDir + TString::Format("rateScan/acceptance_vs_hltRate_%s.pdf", selTag[k].Data()));
+                    }
+                }
+            }
+            _lap(Form("[file %u] HLT LRJ study", fileIt));
+        }
         std::cout << "test 7.5" << "\n";
         // Et-only combined scan (5 categories)
         TH1F* sig_eff_offlineLRJ10kHz_SubjetBased = nullptr;
@@ -13235,7 +15791,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         leg_10kHz_effs->Draw();
 
         // --- Save overlay ---
-        c_effLRJ10kHz.cd(); DrawATLASLabel(); c_effLRJ10kHz.SaveAs(rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay_subjetbased.pdf");
+        SaveTurnOnCanvasWithRatio(&c_effLRJ10kHz, rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay_subjetbased.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
 
 
@@ -13278,7 +15834,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         leg_10kHz_effs_Subjets->Draw();
 
         // --- Save overlay ---
-        c_effLRJ10kHz_Subjet.cd(); DrawATLASLabel(); c_effLRJ10kHz_Subjet.SaveAs(rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay_Subjets_subjetbased.pdf");
+        SaveTurnOnCanvasWithRatio(&c_effLRJ10kHz_Subjet, rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay_Subjets_subjetbased.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
         // --- Leading offline LRJ mass distributions ---
         TH1F* back_h_leading_offlineLRJ_Mass_beforeselection = bookTH1F("back_h_leading_offlineLRJ_Mass_beforeselection", "Leading LRJ Et Distribution;Leading Offline LRJ Mass (Before Selection) [GeV];Fraction of Events / 10 GeV", 40, 0, 400);
@@ -13375,7 +15931,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
                 if (back_jz_count_subleadingLRJ[_jz] >= (unsigned int)kMaxEventsPerSlice) continue;
                 back_jz_count_subleadingLRJ[_jz]++;
             }
-            double backgroundEventWeight = eventWeightsValuesBack->at(0);
+            double backgroundEventWeight = rescaledBackgroundWeight(eventWeightsValuesBack->at(0), bkgWeightRescale, sampleJZSliceValuesBack);
             if(recoAntiKt10LRJLeadingMassValuesBack->size() == 0) continue;
             const bool hasSubleading = (recoAntiKt10LRJSubleadingMassValuesBack->size() > 0);
             const double back_lead_cm = back_lead_constituent_mass_vec[iEvt];
@@ -18302,7 +20858,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             toleg.AddEntry(toHists[k], toLabels[k].Data(), "lp");
         }
         toleg.Draw();
-        cTurnOn.cd(); DrawATLASLabel(); cTurnOn.SaveAs(rateVsEffFileDir + "turn_on_overlay_jetTagger_gFEX_gFEXSim.pdf");
+        SaveTurnOnCanvasWithRatio(&cTurnOn, rateVsEffFileDir + "turn_on_overlay_jetTagger_gFEX_gFEXSim.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
     }
 
     // 3-way turn-on: JetTagger vs gFEX AOD vs gFEX resim @ 40 kHz threshold
@@ -18353,7 +20909,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         sig_h_leading_offlineLRJ_Et->SetLineWidth(1);
         sig_h_leading_offlineLRJ_Et->Draw("HIST SAME");
         toleg40.Draw();
-        cTurnOn40.cd(); DrawATLASLabel(); cTurnOn40.SaveAs(rateVsEffFileDir + "turn_on_overlay_jetTagger_gFEX_gFEXSim_40kHz.pdf");
+        SaveTurnOnCanvasWithRatio(&cTurnOn40, rateVsEffFileDir + "turn_on_overlay_jetTagger_gFEX_gFEXSim_40kHz.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
         // 4-way: same plot + subjet-based 40 kHz turn-on
         if (sig_eff_offlineLRJ_SubjetBased_40kHz) {
@@ -18383,7 +20939,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             sig_h_leading_offlineLRJ_Et->SetLineWidth(1);
             sig_h_leading_offlineLRJ_Et->Draw("HIST SAME");
             toleg40sub.Draw();
-            cTurnOn40sub.cd(); DrawATLASLabel(); cTurnOn40sub.SaveAs(rateVsEffFileDir + "turn_on_overlay_jetTagger_gFEX_gFEXSim_subjetBased_40kHz.pdf");
+            SaveTurnOnCanvasWithRatio(&cTurnOn40sub, rateVsEffFileDir + "turn_on_overlay_jetTagger_gFEX_gFEXSim_subjetBased_40kHz.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
         }
     }
 
@@ -18428,7 +20984,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             tojleg.AddEntry(toJHists[k], toJLabels[k].Data(), "lp");
         }
         tojleg.Draw();
-        cTurnOnJFEX.cd(); DrawATLASLabel(); cTurnOnJFEX.SaveAs(rateVsEffFileDir + "turn_on_overlay_jFEX_jFEXSim_cone.pdf");
+        SaveTurnOnCanvasWithRatio(&cTurnOnJFEX, rateVsEffFileDir + "turn_on_overlay_jFEX_jFEXSim_cone.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
     }
 
     // 5-way turn-on overlay (leading @ 25 kHz) vs truth leading AntiKt4 dressedWZ jet E_T:
@@ -18481,7 +21037,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         to5Truth->SetLineWidth(1);
         to5Truth->Draw("HIST SAME");
         to5leg.Draw();
-        cTurnOn5.cd(); DrawATLASLabel(); cTurnOn5.SaveAs(rateVsEffFileDir + "turn_on_overlay_jFEX_jFEXSim_gFEX_gFEXSim_cone.pdf");
+        SaveTurnOnCanvasWithRatio(&cTurnOn5, rateVsEffFileDir + "turn_on_overlay_jFEX_jFEXSim_gFEX_gFEXSim_cone.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
     }
 
     // 5-way turn-on overlay (4th-leading @ 100 kHz) vs truth 4th-leading AntiKt4 dressedWZ jet E_T.
@@ -18531,7 +21087,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         to5Truth4->SetLineWidth(1);
         to5Truth4->Draw("HIST SAME");
         to5leg4.Draw();
-        cTurnOn5_4th.cd(); DrawATLASLabel(); cTurnOn5_4th.SaveAs(rateVsEffFileDir + "turn_on_overlay_jFEX_jFEXSim_gFEX_gFEXSim_cone_4thLead.pdf");
+        SaveTurnOnCanvasWithRatio(&cTurnOn5_4th, rateVsEffFileDir + "turn_on_overlay_jFEX_jFEXSim_gFEX_gFEXSim_cone_4thLead.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
     }
 
     // ---------------------------------------------------------------------------------------
@@ -18595,7 +21151,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             to3Opts.legendHeader = "Fixed to 25 kHz rate";
             to3Opts.legendScale  = 1.35;   // three short entries in a tall gap
             to3Opts.spectrum = sig_h_truthSRJ_Et_denom_jFEX_turnon;
-            DrawTurnOnWithRatio(to3Curves, to3Opts,
+            DrawLRJTurnOn(to3Curves, to3Opts,
                                 rateVsEffFileDir + "turn_on_overlay_jFEXSim_gFEXSim_cone.pdf");
         }
 
@@ -18628,7 +21184,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             to3Opts4.legendHeader = "Fixed to 100 kHz rate";
             to3Opts4.legendScale  = 1.35;
             to3Opts4.spectrum = sig_h_truth4thSRJ_Et_denom_turnon;
-            DrawTurnOnWithRatio(to3Curves4, to3Opts4,
+            DrawLRJTurnOn(to3Curves4, to3Opts4,
                                 rateVsEffFileDir + "turn_on_overlay_jFEXSim_gFEXSim_cone_4thLead.pdf");
         }
     }
@@ -21969,7 +24525,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     sig_eff_offlineLRJ450->Draw("P SAME");
     sig_eff_offlineLRJ500->Draw("P SAME");
     sigLegEffLRJ->Draw();
-    cSigEffLRJ.cd(); DrawATLASLabel(); cSigEffLRJ.SaveAs(modifiedOutputFileDir + "sig_overlayed_eff_LRJ.pdf");
+    SaveTurnOnCanvasWithRatio(&cSigEffLRJ, modifiedOutputFileDir + "sig_overlayed_eff_LRJ.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
 
     cSigEffLRJ_Dijet.cd();
@@ -22016,7 +24572,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     sig_eff_offlineLRJ450_Dijet->Draw("P SAME");
     sig_eff_offlineLRJ500_Dijet->Draw("P SAME");
     sigLegEffLRJ_Dijet->Draw();
-    cSigEffLRJ_Dijet.cd(); DrawATLASLabel(); cSigEffLRJ_Dijet.SaveAs(modifiedOutputFileDir + "sig_overlayed_eff_LRJ_Dijet.pdf");
+    SaveTurnOnCanvasWithRatio(&cSigEffLRJ_Dijet, modifiedOutputFileDir + "sig_overlayed_eff_LRJ_Dijet.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
 
     cSigEffLRJ_1Subjet.cd();
@@ -22063,7 +24619,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     sig_eff_offlineLRJ450_1Subjet->Draw("P SAME");
     sig_eff_offlineLRJ500_1Subjet->Draw("P SAME");
     sigLegEffLRJ_1Subjet->Draw();
-    cSigEffLRJ_1Subjet.cd(); DrawATLASLabel(); cSigEffLRJ_1Subjet.SaveAs(modifiedOutputFileDir + "sig_overlayed_eff_LRJ_1Subjet.pdf");
+    SaveTurnOnCanvasWithRatio(&cSigEffLRJ_1Subjet, modifiedOutputFileDir + "sig_overlayed_eff_LRJ_1Subjet.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     cBackEffLRJ_1Subjet.cd();
 
@@ -22081,7 +24637,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     back_eff_offlineLRJ200_1Subjet->Draw("P SAME");
     back_eff_offlineLRJ300_1Subjet->Draw("P SAME");
     backLegEffLRJ_1Subjet->Draw();
-    cBackEffLRJ_1Subjet.cd(); DrawATLASLabel(); cBackEffLRJ_1Subjet.SaveAs(modifiedOutputFileDir + "back_overlayed_eff_LRJ_1Subjet.pdf");
+    SaveTurnOnCanvasWithRatio(&cBackEffLRJ_1Subjet, modifiedOutputFileDir + "back_overlayed_eff_LRJ_1Subjet.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
 
     cSigEffLRJ_GrEq2Subjets.cd();
@@ -22128,7 +24684,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     sig_eff_offlineLRJ450_GrEq2Subjets->Draw("P SAME");
     sig_eff_offlineLRJ500_GrEq2Subjets->Draw("P SAME");
     sigLegEffLRJ_GrEq2Subjets->Draw();
-    cSigEffLRJ_GrEq2Subjets.cd(); DrawATLASLabel(); cSigEffLRJ_GrEq2Subjets.SaveAs(modifiedOutputFileDir + "sig_overlayed_eff_LRJ_GrEq2Subjets.pdf");
+    SaveTurnOnCanvasWithRatio(&cSigEffLRJ_GrEq2Subjets, modifiedOutputFileDir + "sig_overlayed_eff_LRJ_GrEq2Subjets.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     cBackEffLRJ_GrEq2Subjets.cd();
 
@@ -22146,7 +24702,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     back_eff_offlineLRJ200_GrEq2Subjets->Draw("P SAME");
     back_eff_offlineLRJ300_GrEq2Subjets->Draw("P SAME");
     backLegEffLRJ_GrEq2Subjets->Draw();
-    cBackEffLRJ_GrEq2Subjets.cd(); DrawATLASLabel(); cBackEffLRJ_GrEq2Subjets.SaveAs(modifiedOutputFileDir + "back_overlayed_eff_LRJ_GrEq2Subjets.pdf");
+    SaveTurnOnCanvasWithRatio(&cBackEffLRJ_GrEq2Subjets, modifiedOutputFileDir + "back_overlayed_eff_LRJ_GrEq2Subjets.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
 
     cSigEffLRJ_Mass100to150.cd();
@@ -22193,7 +24749,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     sig_eff_offlineLRJ450_mass100to150->Draw("P SAME");
     sig_eff_offlineLRJ500_mass100to150->Draw("P SAME");
     sigLegEffLRJ_mass100to150->Draw();
-    cSigEffLRJ_Mass100to150.cd(); DrawATLASLabel(); cSigEffLRJ_Mass100to150.SaveAs(modifiedOutputFileDir + "sig_overlayed_eff_LRJ_mass100to150.pdf");
+    SaveTurnOnCanvasWithRatio(&cSigEffLRJ_Mass100to150, modifiedOutputFileDir + "sig_overlayed_eff_LRJ_mass100to150.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
 
     cBackEffLRJ.cd();
@@ -22235,7 +24791,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     back_eff_offlineLRJ400->Draw("P SAME");
     back_eff_offlineLRJ450->Draw("P SAME");
     backLegEffLRJ->Draw();
-    cBackEffLRJ.cd(); DrawATLASLabel(); cBackEffLRJ.SaveAs(modifiedOutputFileDir + "back_overlayed_eff_LRJ.pdf");
+    SaveTurnOnCanvasWithRatio(&cBackEffLRJ, modifiedOutputFileDir + "back_overlayed_eff_LRJ.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
 
     cSigEffLRJ_gFex_Dijet.cd();
@@ -22281,7 +24837,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     sig_eff_offlineLRJ450_gFexLRJ_Dijet->Draw("P SAME");
     sig_eff_offlineLRJ500_gFexLRJ_Dijet->Draw("P SAME");
     sigLegEffLRJ_gFex_Dijet->Draw();
-    cSigEffLRJ_gFex_Dijet.cd(); DrawATLASLabel(); cSigEffLRJ_gFex_Dijet.SaveAs(modifiedOutputFileDir + "sig_overlayed_eff_LRJ_gFexLRJ_Dijet.pdf");
+    SaveTurnOnCanvasWithRatio(&cSigEffLRJ_gFex_Dijet, modifiedOutputFileDir + "sig_overlayed_eff_LRJ_gFexLRJ_Dijet.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
 
     cSigEffLRJ_gFex.cd();
@@ -22327,7 +24883,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     sig_eff_offlineLRJ450_gFexLRJ->Draw("P SAME");
     sig_eff_offlineLRJ500_gFexLRJ->Draw("P SAME");
     sigLegEffLRJ_gFex->Draw();
-    cSigEffLRJ_gFex.cd(); DrawATLASLabel(); cSigEffLRJ_gFex.SaveAs(modifiedOutputFileDir + "sig_overlayed_eff_LRJ_gFexLRJ.pdf");
+    SaveTurnOnCanvasWithRatio(&cSigEffLRJ_gFex, modifiedOutputFileDir + "sig_overlayed_eff_LRJ_gFexLRJ.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     cSigEffLRJ_jFex.cd();
     // eff. vs. offline leading lrj Et overlay
@@ -22372,7 +24928,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     sig_eff_offlineLRJ450_jFexLRJ->Draw("P SAME");
     sig_eff_offlineLRJ500_jFexLRJ->Draw("P SAME");
     sigLegEffLRJ_jFex->Draw();
-    cSigEffLRJ_jFex.cd(); DrawATLASLabel(); cSigEffLRJ_jFex.SaveAs(modifiedOutputFileDir + "sig_overlayed_eff_LRJ_jFexLRJ.pdf");
+    SaveTurnOnCanvasWithRatio(&cSigEffLRJ_jFex, modifiedOutputFileDir + "sig_overlayed_eff_LRJ_jFexLRJ.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
 
     cBackEffLRJ_gFex.cd();
@@ -22414,7 +24970,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     back_eff_offlineLRJ400_gFexLRJ->Draw("P SAME");
     back_eff_offlineLRJ450_gFexLRJ->Draw("P SAME");
     backLegEffLRJ_gFex->Draw();
-    cBackEffLRJ_gFex.cd(); DrawATLASLabel(); cBackEffLRJ_gFex.SaveAs(modifiedOutputFileDir + "back_overlayed_eff_LRJ_gFexLRJ.pdf");
+    SaveTurnOnCanvasWithRatio(&cBackEffLRJ_gFex, modifiedOutputFileDir + "back_overlayed_eff_LRJ_gFexLRJ.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     cBackEffLRJ_jFex.cd();
     // eff. vs. offline leading lrj Et overlay
@@ -22455,7 +25011,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     back_eff_offlineLRJ400_jFexLRJ->Draw("P SAME");
     back_eff_offlineLRJ450_jFexLRJ->Draw("P SAME");
     backLegEffLRJ_jFex->Draw();
-    cBackEffLRJ_jFex.cd(); DrawATLASLabel(); cBackEffLRJ_jFex.SaveAs(modifiedOutputFileDir + "back_overlayed_eff_LRJ_jFexLRJ.pdf");
+    SaveTurnOnCanvasWithRatio(&cBackEffLRJ_jFex, modifiedOutputFileDir + "back_overlayed_eff_LRJ_jFexLRJ.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     cSigEffLRJ_gFex_LRJ_overlay.cd();
 
@@ -22534,7 +25090,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     sigLegEffLRJ_gFex_LRJ_overlay->Draw();
 
     // Save to a new file/canvas
-    cSigEffLRJ_gFex_LRJ_overlay.cd(); DrawATLASLabel(); cSigEffLRJ_gFex_LRJ_overlay.SaveAs(modifiedOutputFileDir + "sig_overlayed_eff_LRJ_off_vs_gFEX_100_250_400.pdf");
+    SaveTurnOnCanvasWithRatio(&cSigEffLRJ_gFex_LRJ_overlay, modifiedOutputFileDir + "sig_overlayed_eff_LRJ_off_vs_gFEX_100_250_400.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
 
     // JFEX
@@ -22601,7 +25157,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     sigLegEffLRJ_jFex_LRJ_overlay->Draw();
 
     // Save to a new file/canvas
-    cSigEffLRJ_jFex_LRJ_overlay.cd(); DrawATLASLabel(); cSigEffLRJ_jFex_LRJ_overlay.SaveAs(modifiedOutputFileDir + "sig_overlayed_eff_LRJ_off_vs_jFex_100_250_400.pdf");
+    SaveTurnOnCanvasWithRatio(&cSigEffLRJ_jFex_LRJ_overlay, modifiedOutputFileDir + "sig_overlayed_eff_LRJ_off_vs_jFex_100_250_400.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     cSigEffLRJ_gFex_LRJ_Dijet_overlay.cd();
     // ---- 100 GeV ----
@@ -22666,7 +25222,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     //sigLegEffLRJ_gFex_LRJ_Dijet_overlay->Draw(); // TOGGLE DRAW OR DON'T DRAW
 
     // Save to a new file/canvas
-    cSigEffLRJ_gFex_LRJ_Dijet_overlay.cd(); DrawATLASLabel(); cSigEffLRJ_gFex_LRJ_Dijet_overlay.SaveAs(modifiedOutputFileDir + "sig_overlayed_eff_LRJ_off_vs_gFEX_Dijet_150_250_400.pdf");
+    SaveTurnOnCanvasWithRatio(&cSigEffLRJ_gFex_LRJ_Dijet_overlay, modifiedOutputFileDir + "sig_overlayed_eff_LRJ_off_vs_gFEX_Dijet_150_250_400.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     cSigEffLRJ_Mass100to150_LRJ_overlay.cd();
     // ---- 150 GeV ----
@@ -22731,7 +25287,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     sigLegEffLRJ_mass100to150_LRJ_overlay->Draw(); // DRAW OR DON'T DRAW
 
     // Save to a new file/canvas
-    cSigEffLRJ_Mass100to150_LRJ_overlay.cd(); DrawATLASLabel(); cSigEffLRJ_Mass100to150_LRJ_overlay.SaveAs(modifiedOutputFileDir + "sig_overlayed_eff_LRJ_off_vs_LRJ_mass100to150_150_300_450.pdf");
+    SaveTurnOnCanvasWithRatio(&cSigEffLRJ_Mass100to150_LRJ_overlay, modifiedOutputFileDir + "sig_overlayed_eff_LRJ_off_vs_LRJ_mass100to150_150_300_450.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
 
     cSigEffLRJ_Overlay_1Subjet_GrEq2Subjets.cd();
@@ -22797,7 +25353,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     sigLegEffLRJ_1Subjet_GrEq2Subjets_LRJ_overlay->Draw(); // DRAW OR DON'T DRAW
 
     // Save to a new file/canvas
-    cSigEffLRJ_Overlay_1Subjet_GrEq2Subjets.cd(); DrawATLASLabel(); cSigEffLRJ_Overlay_1Subjet_GrEq2Subjets.SaveAs(modifiedOutputFileDir + "sig_overlayed_eff_LRJ_off_vs_1Subjet_GrEq2Subjets_100_250_400.pdf");
+    SaveTurnOnCanvasWithRatio(&cSigEffLRJ_Overlay_1Subjet_GrEq2Subjets, modifiedOutputFileDir + "sig_overlayed_eff_LRJ_off_vs_1Subjet_GrEq2Subjets_100_250_400.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     cBackEffLRJ_Overlay_1Subjet_GrEq2Subjets.cd();
     // ---- 100 GeV ----
@@ -22862,7 +25418,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     backLegEffLRJ_1Subjet_GrEq2Subjets_LRJ_overlay->Draw(); // DRAW OR DON'T DRAW
 
     // Save to a new file/canvas
-    cBackEffLRJ_Overlay_1Subjet_GrEq2Subjets.cd(); DrawATLASLabel(); cBackEffLRJ_Overlay_1Subjet_GrEq2Subjets.SaveAs(modifiedOutputFileDir + "back_overlayed_eff_LRJ_off_vs_1Subjet_GrEq2Subjets_100_200_300.pdf");
+    SaveTurnOnCanvasWithRatio(&cBackEffLRJ_Overlay_1Subjet_GrEq2Subjets, modifiedOutputFileDir + "back_overlayed_eff_LRJ_off_vs_1Subjet_GrEq2Subjets_100_200_300.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     cBackEffLRJ_gFex_LRJ_overlay.cd();
 
@@ -22928,7 +25484,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     backLegEffLRJ_gFex_LRJ_overlay->Draw();
 
     // Save to a new file/canvas
-    cBackEffLRJ_gFex_LRJ_overlay.cd(); DrawATLASLabel(); cBackEffLRJ_gFex_LRJ_overlay.SaveAs(modifiedOutputFileDir + "back_overlayed_eff_LRJ_off_vs_gFEX_100_200_300.pdf");
+    SaveTurnOnCanvasWithRatio(&cBackEffLRJ_gFex_LRJ_overlay, modifiedOutputFileDir + "back_overlayed_eff_LRJ_off_vs_gFEX_100_200_300.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     // jFEX
     cBackEffLRJ_jFex_LRJ_overlay.cd();
@@ -22995,7 +25551,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     //backLegEffLRJ_jFex_LRJ_overlay->Draw();
 
     // Save to a new file/canvas
-    cBackEffLRJ_jFex_LRJ_overlay.cd(); DrawATLASLabel(); cBackEffLRJ_jFex_LRJ_overlay.SaveAs(modifiedOutputFileDir + "back_overlayed_eff_LRJ_off_vs_jFex_100_200_300.pdf");
+    SaveTurnOnCanvasWithRatio(&cBackEffLRJ_jFex_LRJ_overlay, modifiedOutputFileDir + "back_overlayed_eff_LRJ_off_vs_jFex_100_200_300.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
 
     cSigEffb.cd();
@@ -23021,7 +25577,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     sig_eff_b_Et200->Draw("P SAME");
     sig_eff_b_Et250->Draw("P SAME");
     legEffb->Draw();
-    cSigEffb.cd(); DrawATLASLabel(); cSigEffb.SaveAs(modifiedOutputFileDir + "overlayed_eff_b_Et.pdf");
+    SaveTurnOnCanvasWithRatio(&cSigEffb, modifiedOutputFileDir + "overlayed_eff_b_Et.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     // --- Styling ---
     // --- Style background histogram (shaded) ---
@@ -23078,7 +25634,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     leg_10kHz_effs->Draw();
 
     // --- Save overlay ---
-    c_effLRJ10kHz.cd(); DrawATLASLabel(); c_effLRJ10kHz.SaveAs(rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay.pdf");
+    SaveTurnOnCanvasWithRatio(&c_effLRJ10kHz, rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
 
 
@@ -23133,7 +25689,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     leg_10kHz_effs->Draw();
 
     // --- Save overlay ---
-    c_effLRJ10kHz.cd(); DrawATLASLabel(); c_effLRJ10kHz.SaveAs(rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay_subjetbased.pdf");}
+    SaveTurnOnCanvasWithRatio(&c_effLRJ10kHz, rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay_subjetbased.pdf", ProcessLegendLabel(signalFiles[fileIt].second));}
 
     // ======= 3-way overlay: subjet-based vs ET+mass vs ET-only =======
     auto make3wayOverlay = [&](TH1F* hSubjet, TH1F* hEtMass, TH1F* hEtOnly,
@@ -23158,7 +25714,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         legOv->AddEntry(hEtMass, Form("Leading LRJ E_{T} > %.0f GeV + m > %.0f GeV", etMassThresh, massMinThresh), "lp");
         legOv->AddEntry(hEtOnly, Form("Leading LRJ E_{T} > %.0f GeV only", etOnlyThresh), "lp");
         legOv->Draw();
-        cOv.cd(); DrawATLASLabel(); cOv.SaveAs(rateVsEffFileDir + fname);
+        SaveTurnOnCanvasWithRatio(&cOv, rateVsEffFileDir + fname, ProcessLegendLabel(signalFiles[fileIt].second));
     };
 
     // ======= 2-way overlay =======
@@ -23181,7 +25737,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         legOv->AddEntry(hA, labelA, "lp");
         legOv->AddEntry(hB, labelB, "lp");
         legOv->Draw();
-        cOv.cd(); DrawATLASLabel(); cOv.SaveAs(rateVsEffFileDir + fname);
+        SaveTurnOnCanvasWithRatio(&cOv, rateVsEffFileDir + fname, ProcessLegendLabel(signalFiles[fileIt].second));
     };
 
     make3wayOverlay(sig_eff_offlineLRJ10kHz_SubjetBased, eff_ET_mass_10kHz, eff_ET_only_10kHz,
@@ -23228,7 +25784,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         legMs->AddEntry(hMassSel,  Form("Lead. offline LRJ mass #geq %.0f GeV (#varepsilon_{int} = %.3f)", massThreshold, intEff_massSel),  "lp");
         legMs->AddEntry(hNoMassSel, Form("Lead. offline LRJ mass < %.0f GeV (#varepsilon_{int} = %.3f)",  massThreshold, intEff_noMassSel), "lp");
         legMs->Draw();
-        cMs.cd(); DrawATLASLabel(); cMs.SaveAs(rateVsEffFileDir + fname);
+        SaveTurnOnCanvasWithRatio(&cMs, rateVsEffFileDir + fname, ProcessLegendLabel(signalFiles[fileIt].second));
     };
 
     // 10 kHz: subjet-based
@@ -23310,7 +25866,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         legMsOnly->AddEntry(hNoMassSel, Form("Lead. offline LRJ mass < %.0f GeV (#varepsilon_{int} = %.3f)",   massThreshold, intEff_noMassSel), "lp");
         legMsOnly->AddEntry((TObject*)nullptr, Form("All events: #varepsilon_{int} = %.3f", intEff_all), "");
         legMsOnly->Draw();
-        cMsOnly.cd(); DrawATLASLabel(); cMsOnly.SaveAs(rateVsEffFileDir + fname);
+        SaveTurnOnCanvasWithRatio(&cMsOnly, rateVsEffFileDir + fname, ProcessLegendLabel(signalFiles[fileIt].second));
     };
 
     // Mass-split E_T-only comparison: JetTagger vs gFEX (resim) on one canvas, leading offline LRJ
@@ -23352,7 +25908,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
         // Total (mass-inclusive) integrated efficiency, to the right of the ATLAS label
         TLatex tTot; tTot.SetNDC(); tTot.SetTextFont(42); tTot.SetTextColor(kBlack); tTot.SetTextSize(0.028);
         tTot.DrawLatex(0.52, 0.945, Form("All Events #varepsilon_{int}: JetTagger = %.3f, gFEX = %.3f", intEff_jt_all, intEff_gfex_all));
-        cMsCmp.SaveAs(rateVsEffFileDir + fname);
+        SaveTurnOnCanvasWithRatio(&cMsCmp, rateVsEffFileDir + fname, ProcessLegendLabel(signalFiles[fileIt].second));
     };
 
     /*makeMassSplitOnly(sig_eff_offlineLRJ10kHz_SubjetBased_MassSel, sig_eff_offlineLRJ10kHz_SubjetBased_NoMassSel,
@@ -23456,7 +26012,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     leg_10kHz_effs_HiggsMassWindow->Draw();
 
     // --- Save overlay ---
-    c_effLRJ10kHz_HiggsMassWindow.cd(); DrawATLASLabel(); c_effLRJ10kHz_HiggsMassWindow.SaveAs(rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay_HiggsMassWindow.pdf");
+    SaveTurnOnCanvasWithRatio(&c_effLRJ10kHz_HiggsMassWindow, rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay_HiggsMassWindow.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     // For mass window applied
     sig_eff_offlineLRJ10kHz_1Subjet->SetLineColor(kBlack);
@@ -23516,7 +26072,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     leg_10kHz_effs_Subjets->Draw();
 
     // --- Save overlay ---
-    c_effLRJ10kHz_Subjet.cd(); DrawATLASLabel(); c_effLRJ10kHz_Subjet.SaveAs(rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay_Subjets.pdf");
+    SaveTurnOnCanvasWithRatio(&c_effLRJ10kHz_Subjet, rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay_Subjets.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     // ===== Same subjet-split overlay, but cuts tuned to 40 kHz background (gFEX = resimulated objects) =====
     sig_eff_offlineLRJ40kHz_1Subjet->SetLineColor(kBlack);
@@ -23593,7 +26149,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     // Subjet-inclusive (total) integrated efficiency, to the right of the ATLAS label
     TLatex tTotSub; tTotSub.SetNDC(); tTotSub.SetTextFont(42); tTotSub.SetTextColor(kBlack); tTotSub.SetTextSize(0.028);
     tTotSub.DrawLatex(0.52, 0.945, Form("All Subjets #varepsilon_{int}: JetTagger = %.3f, gFEX = %.3f", ie_jt_all_40, ie_gfex_all_40));
-    c_effLRJ40kHz_Subjet.SaveAs(rateVsEffFileDir + "sig_eff_offline_LRJ40kHz_overlay_Subjets.pdf");
+    SaveTurnOnCanvasWithRatio(&c_effLRJ40kHz_Subjet, rateVsEffFileDir + "sig_eff_offline_LRJ40kHz_overlay_Subjets.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     // Subleading / dijet selection rate curves @ 10 kHz
 
@@ -23644,7 +26200,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     leg_10kHz_effs_Subleading->Draw();
 
     // --- Save overlay ---
-    c_effLRJ10kHz_Subleading.cd(); DrawATLASLabel(); c_effLRJ10kHz_Subleading.SaveAs(rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay_Subleading.pdf");
+    SaveTurnOnCanvasWithRatio(&c_effLRJ10kHz_Subleading, rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay_Subleading.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     // For mass window applied
     sig_eff_offlineLRJ10kHz_HiggsMassWindow_Subleading->SetLineColor(kBlack);
@@ -23704,7 +26260,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     leg_10kHz_effs_HiggsMassWindow_Subleading->Draw();
 
     // --- Save overlay ---
-    c_effLRJ10kHz_HiggsMassWindow_Subleading.cd(); DrawATLASLabel(); c_effLRJ10kHz_HiggsMassWindow_Subleading.SaveAs(rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay_HiggsMassWindow_Subleading.pdf");
+    SaveTurnOnCanvasWithRatio(&c_effLRJ10kHz_HiggsMassWindow_Subleading, rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay_HiggsMassWindow_Subleading.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     // For mass window applied
     sig_eff_offlineLRJ10kHz_1Subjet_Subleading->SetLineColor(kBlack);
@@ -23764,7 +26320,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     leg_10kHz_effs_Subjets_Subleading->Draw();
 
     // --- Save overlay ---
-    c_effLRJ10kHz_Subjet_Subleading.cd(); DrawATLASLabel(); c_effLRJ10kHz_Subjet_Subleading.SaveAs(rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay_Subjets_Subleading.pdf");
+    SaveTurnOnCanvasWithRatio(&c_effLRJ10kHz_Subjet_Subleading, rateVsEffFileDir + "sig_eff_offline_LRJ10kHz_overlay_Subjets_Subleading.pdf", ProcessLegendLabel(signalFiles[fileIt].second));
 
     sig_h_ConstituentMass_vec.push_back(sig_h_LeadingJetTaggerLRJ_ConstituentMass);
     back_h_ConstituentMass_vec.push_back(back_h_LeadingJetTaggerLRJ_ConstituentMass);
@@ -23842,6 +26398,8 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     TCanvas cReclusterEtOnly_Log = new TCanvas("cReclusterEtOnly_Log",
                                                "Re-clustering comparison, E_{T}-only rate vs eff (log)", 800, 600);
     cReclusterEtOnly_Log.SetLogy();
+    // y range [Hz]; the 40 kHz efficiency lines start at the floor so they stay inside the frame
+    const double reclusterRateVsEffYMin = 500.0, reclusterRateVsEffYMax = 1.0e5;
 
     // The E_T-only turn-on itself is drawn by DrawTurnOnWithRatio (analysisHelperFunctions.h),
     // which owns its canvas, legend and ratio pad. All this side has to do is collect the curves
@@ -23949,10 +26507,12 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
     // Wider and a little smaller than they were: each entry now also carries the input-tower
     // E_T cut and the pileup suppression, which is roughly half again the old width even
     // after "Re-clustering" was dropped from the noun.
-    TLegend* legReclusterEtOnly = new TLegend(0.26, 0.18, 0.94, 0.44);
+    // Right of the 40 kHz efficiency lines, with a narrower marker column
+    TLegend* legReclusterEtOnly = new TLegend(0.53, 0.18, 0.95, 0.44);
     legReclusterEtOnly->SetBorderSize(0);
     legReclusterEtOnly->SetFillStyle(0);
     legReclusterEtOnly->SetTextSize(0.026);
+    legReclusterEtOnly->SetMargin(0.15);
 
     // Header text for the turn-on template's legend (same convention as the other rate-tuned
     // legends: say what working point the curves sit at, so they are not read as sharing a cut).
@@ -24107,6 +26667,30 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             std::cout << "Overlay mixes algorithm versions — appending v<N> to legend labels\n";
         if (overlayMixesNIOs)
             std::cout << "Overlay mixes input-object counts — appending IOs=<N> to legend labels\n";
+    }
+
+    // Input-tower E_T cut (_T<n>_): quoted in the re-clustering legends only when the run mixes it
+    bool overlayMixesTowerCut = false;
+    {
+        std::set<std::string> towerCuts;
+        for (unsigned int f = 0; f < backgroundFiles.size(); ++f) {
+            std::smatch m;
+            const std::string& bt = backgroundFiles[f].second;
+            if (std::regex_search(bt, m, std::regex("_T(\\d+)_"))) towerCuts.insert(m[1]);
+        }
+        overlayMixesTowerCut = towerCuts.size() > 1;
+    }
+
+    // d_search (_rMerge_<x>_): likewise quoted in the re-clustering legends only when the run mixes it
+    bool overlayMixesDSearch = false;
+    {
+        std::set<std::string> rMerges;
+        for (unsigned int f = 0; f < backgroundFiles.size(); ++f) {
+            std::smatch m;
+            const std::string& bt = backgroundFiles[f].second;
+            if (std::regex_search(bt, m, std::regex("_rMerge_([0-9.]+)_"))) rMerges.insert(m[1]);
+        }
+        overlayMixesDSearch = rMerges.size() > 1;
     }
 
     // And for the WTACone jet calibration (lrjProductions): the two productions share every
@@ -24613,7 +27197,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             o.xTitle       = "Offline Leading LRJ E_{T} [GeV]";
             o.legendHeader = "Cuts tuned to 10 kHz background";
             o.spectrum     = sig_h_leading_offlineLRJ_Et;
-            DrawTurnOnWithRatio(turnOn10kHz_Curves, o,
+            DrawLRJTurnOn(turnOn10kHz_Curves, o,
                                 overlayOutputFileDir + "sig_eff_offline_LRJ10kHz.pdf");
         }
 
@@ -24656,7 +27240,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             o.xTitle       = "Offline Leading LRJ E_{T} [GeV]";
             o.legendHeader = "Cuts tuned to 10 kHz background";
             o.spectrum     = sig_h_leading_offlineLRJ_Et;
-            DrawTurnOnWithRatio(turnOn10kHz_HiggsMassWindow_Curves, o,
+            DrawLRJTurnOn(turnOn10kHz_HiggsMassWindow_Curves, o,
                                 overlayOutputFileDir + "sig_eff_offline_LRJ10kHz_HiggsMassWindow.pdf");
         }
 
@@ -24714,7 +27298,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             o.xTitle       = "Offline Leading LRJ E_{T} [GeV]";
             o.legendHeader = "Cuts tuned to 10 kHz background";
             o.spectrum     = sig_h_leading_offlineLRJ_Et;
-            DrawTurnOnWithRatio(turnOn10kHz_Subjets_Curves, o,
+            DrawLRJTurnOn(turnOn10kHz_Subjets_Curves, o,
                                 overlayOutputFileDir + "sig_eff_offline_LRJ10kHz_Subjets.pdf");
         }
 
@@ -24744,7 +27328,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             o.xTitle       = "Offline Leading LRJ E_{T} [GeV]";
             o.legendHeader = "Cuts tuned to 10 kHz background";
             o.spectrum     = sig_h_leading_offlineLRJ_Et;
-            DrawTurnOnWithRatio(turnOn10kHz_SubjetBased_Curves, o,
+            DrawLRJTurnOn(turnOn10kHz_SubjetBased_Curves, o,
                                 overlayOutputFileDir + "sig_eff_offline_LRJ10kHz_SubjetBased.pdf");
         }
 
@@ -24785,7 +27369,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             o.xTitle       = "Offline Leading LRJ E_{T} [GeV]";
             o.legendHeader = "Cuts tuned to 10 kHz background";
             o.spectrum     = sig_h_leading_offlineLRJ_Et;
-            DrawTurnOnWithRatio(turnOn10kHz_SubjetBased_OfflineSubjets_Curves, o,
+            DrawLRJTurnOn(turnOn10kHz_SubjetBased_OfflineSubjets_Curves, o,
                                 overlayOutputFileDir + "sig_eff_offline_LRJ10kHz_SubjetBased_OfflineSubjets.pdf");
         }
 
@@ -24828,7 +27412,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             o.xTitle       = "Offline Leading LRJ E_{T} [GeV]";
             o.legendHeader = header;
             o.spectrum     = sig_h_leading_offlineLRJ_Et;
-            DrawTurnOnWithRatio(acc, o, overlayOutputFileDir + outName + ".pdf");
+            DrawLRJTurnOn(acc, o, overlayOutputFileDir + outName + ".pdf");
         };
 
         // SubjetBased 10 kHz
@@ -25012,9 +27596,10 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
                 TurnOnCurve tcGfx;
                 tcGfx.h = sig_eff_gFEX_Sim_40kHz_vec[fileIt];
                 tcGfx.color = colorGFEX; tcGfx.marker = 33;   // filled diamond = gFEX (Resim)
-                tcGfx.label = Form("gFEX LRJ E_{T} > %.0f GeV only, %s",
+                tcGfx.label = Form("gFEX LRJ E_{T} > %.0f GeV only, %s [#varepsilon_{int}=%.3f]",
                             (thr_gFEX_Sim_40kHz_vec.size()>fileIt ? thr_gFEX_Sim_40kHz_vec[fileIt] : -1.0),
-                            legLabelSig_SampleInfoOnly.c_str());
+                            legLabelSig_SampleInfoOnly.c_str(),
+                            (intEff_gFEX_ETonly_40kHz_all_vec.size()>fileIt ? intEff_gFEX_ETonly_40kHz_all_vec[fileIt] : 0.));
                 compareSubjetVsET40kHzCurves.push_back(tcGfx);
             }
 
@@ -25023,7 +27608,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
                 cmpOpts.xTitle       = "Offline Leading LRJ E_{T} [GeV]";
                 cmpOpts.legendHeader = "Subjet-based vs lead. LRJ E_{T}-only thresholds @ 40 kHz";
                 cmpOpts.spectrum     = sig_h_leading_offlineLRJ_Et;
-                DrawTurnOnWithRatio(compareSubjetVsET40kHzCurves, cmpOpts,
+                DrawLRJTurnOn(compareSubjetVsET40kHzCurves, cmpOpts,
                                     overlayOutputFileDir + "sig_eff_compare_SubjetVsET_40kHz_overlay.pdf");
             }
         }
@@ -25074,7 +27659,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
                 cfgOpts.xTitle       = "Offline Leading LRJ E_{T} [GeV]";
                 cfgOpts.legendHeader = "Subjet-based vs lead. LRJ E_{T}-only thresholds @ 40 kHz";
                 cfgOpts.spectrum     = sig_h_leading_offlineLRJ_Et;
-                DrawTurnOnWithRatio(compareSubjetVsET40kHzConfigLegCurves, cfgOpts,
+                DrawLRJTurnOn(compareSubjetVsET40kHzConfigLegCurves, cfgOpts,
                     overlayOutputFileDir + "sig_eff_compare_SubjetVsET_40kHz_overlay_configLegend.pdf");
             }
         }
@@ -25170,8 +27755,26 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
                 seedTOOpts.legendHeader = headerTO;
                 seedTOOpts.processLabel = procLabelTO;
                 seedTOOpts.spectrum     = sig_h_leading_offlineLRJ_Et;
-                DrawTurnOnWithRatio(seedCompareTOCurves, seedTOOpts,
-                    overlayOutputFileDir + "sig_eff_compare_SubjetVsET_40kHz_seedComparison_overlay.pdf");
+                // Main plot: inclusive integrated efficiency on each entry, legend sized to the space
+                // available (the effPrintouts copy below starts from the plain labels)
+                {
+                    auto ieAllAt = [](const std::vector<double>& v, int idx) -> double {
+                        return (idx >= 0 && (size_t)idx < v.size()) ? v[idx] : 0.0;
+                    };
+                    std::vector<TurnOnCurve> seedCompareTOMainCurves = seedCompareTOCurves;
+                    seedCompareTOMainCurves[0].label += Form(", #varepsilon_{int}=%.3f",
+                        ieAllAt(intEff_SubjetBased_35kHz_all_vec, idxEnabledTO));
+                    seedCompareTOMainCurves[1].label += Form(", #varepsilon_{int}=%.3f",
+                        ieAllAt(intEff_ETonly_40kHz_all_vec, idxDisabledTO));
+                    if(seedCompareTOMainCurves.size() > 2)
+                        seedCompareTOMainCurves[2].label += Form(", #varepsilon_{int}=%.3f",
+                            ieAllAt(intEff_gFEX_ETonly_40kHz_all_vec, idxEnabledTO));
+                    TurnOnOpts seedTOMainOpts = seedTOOpts;
+                    seedTOMainOpts.legendFit    = true;
+                    seedTOMainOpts.legendMargin = 0.10;
+                    DrawLRJTurnOn(seedCompareTOMainCurves, seedTOMainOpts,
+                        overlayOutputFileDir + "sig_eff_compare_SubjetVsET_40kHz_seedComparison_overlay.pdf");
+                }
 
                 // --- Copy of the plot above carrying per-curve integrated efficiencies
                 //     (total, lead. offline LRJ mass >= threshold, < threshold). These used to
@@ -25205,7 +27808,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
                                offlineLRJMassSel_threshold, offlineLRJMassSel_threshold);
                     // One entry per row: these labels are far too wide to sit two abreast.
                     effOpts.legendCols = 1;
-                    DrawTurnOnWithRatio(seedCompareTOEffCurves, effOpts,
+                    DrawLRJTurnOn(seedCompareTOEffCurves, effOpts,
                         overlayOutputFileDir + "sig_eff_compare_SubjetVsET_40kHz_seedComparison_effPrintouts_overlay.pdf");
                 }
 
@@ -25257,7 +27860,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
                     splitOpts.legendHeader = headerTO;
                     splitOpts.processLabel = procLabelTO;
                     splitOpts.spectrum     = sig_h_leading_offlineLRJ_Et;
-                    DrawTurnOnWithRatio(split, splitOpts, overlayOutputFileDir + outName + ".pdf");
+                    DrawLRJTurnOn(split, splitOpts, overlayOutputFileDir + outName + ".pdf");
                 };
 
                 // Offline truth-subjet count of the leading LRJ (>= 2 vs <= 1). The count is the
@@ -25734,10 +28337,14 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             // T0 is printed as "> 0 GeV" rather than "no cut": the comparison these canvases
             // exist for is T0 against T2, and the two read as one scale that way. Omitted
             // entirely for names predating the _T<n> tag, where the value is unknown.
-            if (fileInfo.inputTowerEtThreshold >= 0.0)
+            if (overlayMixesTowerCut && fileInfo.inputTowerEtThreshold >= 0.0)
                 reclusterLabel += Form(", E_{T, tower} > %.0f GeV", fileInfo.inputTowerEtThreshold);
             if (!fileInfo.puSuppression.empty())
                 reclusterLabel += ", " + fileInfo.puSuppression;
+            if (overlayMixesDSearch)
+                reclusterLabel += (std::stod(rMergeValue) == 0.001)
+                    ? std::string(", d_{search} disabled")
+                    : std::string(Form(", d_{search} = %s", rMergeValue.c_str()));
 
             // ---- (a) rate vs efficiency, E_T-only legs only ----------------
             // Colours come from the same colourblind-friendly Petroff palette the rest of the
@@ -25772,8 +28379,8 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
                 gLeadEt->Draw("AP");
                 gPad->Update();                       // frame histogram only exists after a paint
                 if (TH1* frameEt = gLeadEt->GetHistogram()) {
-                    frameEt->SetMinimum(50.0);        // log axis needs a positive floor
-                    frameEt->SetMaximum(1.0e5);
+                    frameEt->SetMinimum(reclusterRateVsEffYMin);   // log axis needs a positive floor
+                    frameEt->SetMaximum(reclusterRateVsEffYMax);
                     frameEt->GetXaxis()->SetLimits(0.0, 1.0);
                 }
                 gPad->Modified();
@@ -25810,6 +28417,16 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
                         ? 27 : 33);
                     gGfx->SetMarkerSize(1.0);
                     gGfx->Draw("P SAME");
+                    // gFEX best efficiency reachable at 40 kHz, same marker as the per-file lines below
+                    {
+                        auto best40kGfx = FindBestPointBelowRate(gGfx, 4e4);
+                        TLine* vline40kGfx = new TLine(best40kGfx.first, reclusterRateVsEffYMin,
+                                                       best40kGfx.first, 4e4);
+                        vline40kGfx->SetLineColor(colorGFEX);
+                        vline40kGfx->SetLineStyle(2);
+                        vline40kGfx->SetLineWidth(2);
+                        vline40kGfx->Draw("SAME");
+                    }
                     // Process is named once, top right, rather than repeated inside this entry.
                     // The pileup is not, when there is more than one of them on the canvas.
                     legReclusterEtOnly->AddEntry(gGfx,
@@ -25820,7 +28437,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
             // Per-file marker of the best efficiency reachable at 40 kHz.
             {
                 auto best40k = FindBestPointBelowRate(gLeadEt, 4e4);
-                TLine* vline40k = new TLine(best40k.first, 50.0, best40k.first, 4e4);
+                TLine* vline40k = new TLine(best40k.first, reclusterRateVsEffYMin, best40k.first, 4e4);
                 vline40k->SetLineColor(color);
                 vline40k->SetLineStyle(2);
                 vline40k->SetLineWidth(2);
@@ -25924,7 +28541,10 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
                     reclusterOpts.legendHeader = reclusterTurnOn40kHeader;
                     reclusterOpts.processLabel = legLabelSig_SampleInfoOnly;
                     reclusterOpts.spectrum     = sig_h_leading_offlineLRJ_Et;
-                    DrawTurnOnWithRatio(reclusterTurnOn40kCurves, reclusterOpts,
+                    // Legend text sized to fill the space above the plateau for the entry count
+                    reclusterOpts.legendFit    = true;
+                    reclusterOpts.legendMargin = 0.10;
+                    DrawLRJTurnOn(reclusterTurnOn40kCurves, reclusterOpts,
                                         overlayOutputFileDir + "recluster_ETonly_TurnOn_40kHz.pdf");
                 }
             }
@@ -25986,7 +28606,7 @@ for (unsigned int fileIt = 0; fileIt < backgroundFiles.size(); ++fileIt){
                     splitOpts.legendHeader = reclusterTurnOn40kHeader;
                     splitOpts.processLabel = legLabelSig_SampleInfoOnly;
                     splitOpts.spectrum     = sig_h_leading_offlineLRJ_Et;
-                    DrawTurnOnWithRatio(acc, splitOpts,
+                    DrawLRJTurnOn(acc, splitOpts,
                                         overlayOutputFileDir + outName + ".pdf");
                 }
             };
@@ -27008,7 +29628,7 @@ void largeRJetRun(bool overlayThreeFiles = false){
             if (mixed140_200) {
                 for (size_t i = 0; i < n; ++i) {
                     std::string k = backgroundFiles[i].second;
-                    for (const char* rt : { "r16129", "r16130" })
+                    for (const char* rt : { "r16129", "r16130", "r17879", "r17880" })
                         for (size_t p = k.find(rt); p != std::string::npos; p = k.find(rt, p))
                             k.replace(p, 6, "rPU");
                     cfgKey[i] = k;
@@ -27042,6 +29662,9 @@ void largeRJetRun(bool overlayThreeFiles = false){
             std::string d = lrj_plot_overlay_dir_;
             if (d.find('/') == std::string::npos) d = "overlayMultipleFiles/" + d;
             if (d.back() != '/') d += '/';
+            // mc23 pairs: <name>_mc23/, so a study rerun on mc23 keeps its mc21 plots
+            if (!signalFiles.empty() && signalFiles[0].second.find("mc23_13p6TeV") != std::string::npos
+                && d.find("mc23") == std::string::npos) d.insert(d.size() - 1, "_mc23");
             overlayOutputFileDir = d.c_str();
             std::cout << "[pairs] overlay output directory overridden: " << d << "\n";
         }

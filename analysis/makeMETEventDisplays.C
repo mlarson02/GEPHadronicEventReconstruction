@@ -1,5 +1,6 @@
 #include "analysisHelperFunctions.h"
 #include "chainSource.h"
+#include "mc23Samples.h"   // use_mc23_: run the mc21 names below on the mc23 samples
 
 #include <regex>
 #include <string>
@@ -45,7 +46,7 @@ void DrawATLASLabel(double x = 0.20, double /*y*/ = 0.88, const char* status = "
     TLatex p; p.SetNDC(); p.SetTextFont(42); p.SetTextColor(kBlack); p.SetTextSize(0.04);
     p.DrawLatex(x + 0.13, yAtlas, status);
     TLatex e; e.SetNDC(); e.SetTextFont(42); e.SetTextColor(kBlack); e.SetTextSize(0.035);
-    e.DrawLatex(x, yInfo, "#sqrt{s} = 14 TeV");
+    e.DrawLatex(x, yInfo, Form("#sqrt{s} = %s TeV", sqrt_s_label_.c_str()));
 }
 
 // -----------------------------------------------------------------------
@@ -617,6 +618,21 @@ static void dumpFexTowerPositions(const std::string& label, int iEvt,
 }
 
 // -----------------------------------------------------------------------
+// SumET mode (callMakeMETEventDisplays sumETMode): GEP sums as metEmulation.cc builds them
+const double gep_sumet_tob_max_gev_ = 2048.0;   // 13-bit SumET x 0.25 GeV; the emulator wraps above it
+const double gep_et_lsb_gev_        = 0.25;     // per-object E_T digitization
+const unsigned int gep_max_towers_  = 4096;     // maxTowersConsidered_ (metConstants/constants.h)
+const unsigned int gep_max_jets_    = 10;       // maxJetsConsidered_
+// Resimulated gFEX SumET is stored 4x too small (GepOutputReader * 0.25 on an already-MeV SumEt());
+// as gfex_resim_sumet_scale_ in metAnalysisAndRates.C. The 12-bit field saturates at 4095 x 200 MeV.
+//const double gfex_resim_sumet_scale_ = 4.0;   // pre-v42 GEP ntuples
+const double gfex_resim_sumet_scale_ = 1.0;      // v42+ (SumET fixed 11-12), as in metAnalysisAndRates.C
+const double gfex_sumet_sat_gev_     = 819.0;
+// gFEX emulated towers: towerEt() is 200 MeV counts, but HERNTupler divides it by 1000 as if MeV.
+// Set to 1.0 once HERNTupler applies the 200 MeV LSB, or it double-corrects.
+const double gfex_tower_et_scale_    = 200.0;
+
+// -----------------------------------------------------------------------
 // Per-MET-algorithm display info: name, color, line style, and the
 // METx/METy/MET/SumET values used both for the phi line on page 1 and
 // the vector arrow on page 2 and the text dump on page 3.
@@ -644,9 +660,18 @@ void callMakeMETEventDisplays(std::string herInputFile,
                               bool   drawJFexTowers          = false, // separate PDF of jFEX emulated tower eta-phi displays (same events as the MET displays)
                               double fexTowerZMin            = 0.0,  // z-axis floor [GeV] for the g/jFEX tower displays; >= 0 means auto (most negative tower, or 0). Every tower is drawn, no E_T threshold
                               double fexTowerZMax            = 0.0,  // z-axis ceiling [GeV]; <= 0 means auto (largest tower E_T in the event)
-                              int    fexTowerDumpEvent       = -1    // dump every tower position/E_T: -1 = the first displayed event, >= 0 = that iEvt, -2 = never
+                              int    fexTowerDumpEvent       = -1,   // dump every tower position/E_T: -1 = the first displayed event, >= 0 = that iEvt, -2 = never
+                              bool   sumETMode               = false, // SumET table instead of MET; no phi_MET lines or transverse view; towers / calibrated jets of the emu config
+                              bool   saturatedOnly           = false, // sumETMode: only events with GEP Tower + Jet SumET >= 2048 GeV
+                              double backMinTotalMET         = -1.0,  // background-only: >= 0 selects GEP Total MET > this [GeV] instead of the over-reco filter, no HSTP filter (JZ0-only rates)
+                              unsigned int maxEventDisplays  = 200,   // events drawn per call
+                              bool   singlePDF               = false  // transverse pages go into METEventDisplays.pdf too
                               ) {
     SetPlotStyle();
+    const auto inputs = mc23FilePair({herInputFile, metEmuFile});   // mc23 counterparts if use_mc23_
+    herInputFile = inputs.first;
+    metEmuFile   = inputs.second;
+    SetSqrtSFromPath(herInputFile);
 
     // --- Hardcoded display thresholds (jet E_T cuts for eta-phi circles / transverse arrows) ---
     const double truthJetMinEt    = 15.0;   // truth WZ-dressed AntiKt4 jets
@@ -663,7 +688,7 @@ void callMakeMETEventDisplays(std::string herInputFile,
     std::string emuBase = metEmuFile.substr(metEmuFile.rfind('/') + 1);
     std::string emuTag  = emuBase.substr(0, emuBase.rfind(".root"));
 
-    TString outDir = "metEventDisplays/" + signalString + "_" + emuTag + "/";
+    TString outDir = "metEventDisplays/" + signalString + "_" + emuTag + (saturatedOnly ? "_saturated" : "") + "/";
     gSystem->mkdir(outDir, true);
 
     // --- Files ---
@@ -676,11 +701,29 @@ void callMakeMETEventDisplays(std::string herInputFile,
 
     // --- Trees from HER input ntuple ---
     TTree* eventInfoTree              = (TTree*)herFile->Get("eventInfoTree");
-    TTree* gepCellsTowersEtaSKTree    = (TTree*)herFile->Get("gepCellsTowersEtaSKTree");
-    TTree* gepWTAConeEtaSKJetsTree    = (TTree*)herFile->Get("gepWTAConeCellsTowersEtaSKJetsTree");
-    TTree* gFexMETTree                = (TTree*)herFile->Get("gFexMETTree");
-    TTree* gFexMETNoiseCutTree        = (TTree*)herFile->Get("gFexMETNoiseCutTree");
-    TTree* gFexMETRmsTree             = (TTree*)herFile->Get("gFexMETRmsTree");
+    // SumET mode reads what the emulator summed: the config's PU-suppressed towers and the calibrated
+    // jets. MET mode keeps the EtaSK towers but draws the config's calibrated jets, as the emulator's jet term uses.
+    const std::string puVariant = emuTag.find("_NoSK_")  != std::string::npos ? ""
+                                : emuTag.find("_EtaSK_") != std::string::npos ? "EtaSK"
+                                : emuTag.find("_SK_")    != std::string::npos ? "SK" : "EtaSK";
+    const std::string towerTreeName = sumETMode ? "gepCellsTowers" + puVariant + "Tree" : "gepCellsTowersEtaSKTree";
+    std::string jetTreeName = "gepWTAConeCellsTowers" + puVariant + "CalibJetsTree";
+    TTree* gepCellsTowersEtaSKTree    = (TTree*)herFile->Get(towerTreeName.c_str());
+    TTree* gepWTAConeEtaSKJetsTree    = (TTree*)herFile->Get(jetTreeName.c_str());
+    if (!gepWTAConeEtaSKJetsTree) {
+        std::cout << jetTreeName << " not found (ntuple made without the JES calibration) — using uncalibrated jets\n";
+        jetTreeName = "gepWTAConeCellsTowers" + puVariant + "JetsTree";
+        gepWTAConeEtaSKJetsTree = (TTree*)herFile->Get(jetTreeName.c_str());
+    }
+    const std::string globalTowerLabel = sumETMode ? "Global towers (" + (puVariant.empty() ? std::string("NoSK") : puVariant) + ")"
+                                                   : std::string("Global towers (EtaSK)");
+    if (sumETMode)
+        std::cout << "SumET mode: towers from " << towerTreeName << ", jets from " << jetTreeName
+                  << (saturatedOnly ? ", saturated events only" : "") << "\n";
+    // AOD gFEX MET trees dropped (GEP-only ntuples): the sig_gMET* values below come from the resim trees
+    // TTree* gFexMETTree                = (TTree*)herFile->Get("gFexMETTree");
+    // TTree* gFexMETNoiseCutTree        = (TTree*)herFile->Get("gFexMETNoiseCutTree");
+    // TTree* gFexMETRmsTree             = (TTree*)herFile->Get("gFexMETRmsTree");
     TTree* jFexMETTree                = (TTree*)herFile->Get("jFexMETTree");
     TTree* metTruthTree               = (TTree*)herFile->Get("metTruthTree");
     TTree* inTimeAntiKt4TruthJetsTree = (TTree*)herFile->Get("inTimeAntiKt4TruthJetsTree");
@@ -778,39 +821,39 @@ void callMakeMETEventDisplays(std::string herInputFile,
     outOfTimeAntiKt4TruthJetsTree->SetBranchAddress("Eta", &ootPUJetEtaValues);
     outOfTimeAntiKt4TruthJetsTree->SetBranchAddress("Phi", &ootPUJetPhiValues);
 
-    // ---- gFEX JwoJ MET (from HER) ----
+    // ---- gFEX JwoJ MET (resim, filled per event from gFexSimTree below) ----
     double sig_gMET = 0, sig_gMETX = 0, sig_gMETY = 0, sig_gSumET = 0;
-    gFexMETTree->SetBranchAddress("gMET",   &sig_gMET);
-    gFexMETTree->SetBranchAddress("gMETX",  &sig_gMETX);
-    gFexMETTree->SetBranchAddress("gMETY",  &sig_gMETY);
-    gFexMETTree->SetBranchAddress("gSumET", &sig_gSumET);
+    // gFexMETTree->SetBranchAddress("gMET",   &sig_gMET);
+    // gFexMETTree->SetBranchAddress("gMETX",  &sig_gMETX);
+    // gFexMETTree->SetBranchAddress("gMETY",  &sig_gMETY);
+    // gFexMETTree->SetBranchAddress("gSumET", &sig_gSumET);
 
     // ---- gFEX NoiseCut MET ----
     double sig_gMET_NC = 0, sig_gMETX_NC = 0, sig_gMETY_NC = 0, sig_gSumET_NC = 0;
-    gFexMETNoiseCutTree->SetBranchAddress("gMET",   &sig_gMET_NC);
-    gFexMETNoiseCutTree->SetBranchAddress("gMETX",  &sig_gMETX_NC);
-    gFexMETNoiseCutTree->SetBranchAddress("gMETY",  &sig_gMETY_NC);
-    gFexMETNoiseCutTree->SetBranchAddress("gSumET", &sig_gSumET_NC);
+    // gFexMETNoiseCutTree->SetBranchAddress("gMET",   &sig_gMET_NC);
+    // gFexMETNoiseCutTree->SetBranchAddress("gMETX",  &sig_gMETX_NC);
+    // gFexMETNoiseCutTree->SetBranchAddress("gMETY",  &sig_gMETY_NC);
+    // gFexMETNoiseCutTree->SetBranchAddress("gSumET", &sig_gSumET_NC);
 
     // ---- gFEX Rms MET ----
     double sig_gMET_Rms = 0, sig_gMETX_Rms = 0, sig_gMETY_Rms = 0, sig_gSumET_Rms = 0;
-    gFexMETRmsTree->SetBranchAddress("gMET",   &sig_gMET_Rms);
-    gFexMETRmsTree->SetBranchAddress("gMETX",  &sig_gMETX_Rms);
-    gFexMETRmsTree->SetBranchAddress("gMETY",  &sig_gMETY_Rms);
-    gFexMETRmsTree->SetBranchAddress("gSumET", &sig_gSumET_Rms);
+    // gFexMETRmsTree->SetBranchAddress("gMET",   &sig_gMET_Rms);
+    // gFexMETRmsTree->SetBranchAddress("gMETX",  &sig_gMETX_Rms);
+    // gFexMETRmsTree->SetBranchAddress("gMETY",  &sig_gMETY_Rms);
+    // gFexMETRmsTree->SetBranchAddress("gSumET", &sig_gSumET_Rms);
 
     // ---- jFEX MET (magnitude only) ----
     double sig_jMET = 0;
     jFexMETTree->SetBranchAddress("jMET", &sig_jMET);
 
     // ---- Truth MET (NonInt + optional XY) ----
-    double sig_metTruthNonInt = 0;
-    double sig_metTruthNonIntX = 0, sig_metTruthNonIntY = 0;
-    metTruthTree->SetBranchAddress("metTruthNonInt", &sig_metTruthNonInt);
-    bool hasTruthNonIntXY = metTruthTree->FindBranch("metTruthNonIntX") != nullptr;
-    if (hasTruthNonIntXY) {
-        metTruthTree->SetBranchAddress("metTruthNonIntX", &sig_metTruthNonIntX);
-        metTruthTree->SetBranchAddress("metTruthNonIntY", &sig_metTruthNonIntY);
+    double sig_metTruthInt = 0;
+    double sig_metTruthIntX = 0, sig_metTruthIntY = 0;
+    metTruthTree->SetBranchAddress("metTruthInt", &sig_metTruthInt);
+    bool hasTruthIntXY = metTruthTree->FindBranch("metTruthIntX") != nullptr;
+    if (hasTruthIntXY) {
+        metTruthTree->SetBranchAddress("metTruthIntX", &sig_metTruthIntX);
+        metTruthTree->SetBranchAddress("metTruthIntY", &sig_metTruthIntY);
     }
 
     // ---- GEP MET (from emu output) ----
@@ -844,13 +887,34 @@ void callMakeMETEventDisplays(std::string herInputFile,
     if (hasSumJetET)   metTree->SetBranchAddress("SumJetET",   &sig_SumJetET);
     if (hasSumTowerET) metTree->SetBranchAddress("SumTowerET", &sig_SumTowerET);
 
+    // ---- Resimulated gFEX MET/SumET (SumET x gfex_resim_sumet_scale_), plus truth calo SumET in SumET mode ----
+    const char* gFexSimTreeName[3] = { "gFexMETJwoJSimTree", "gFexMETNoiseCutSimTree", "gFexMETRmsSimTree" };
+    TTree* gFexSimTree[3]  = { nullptr, nullptr, nullptr };
+    double gFexSimSumET[3] = { 0.0, 0.0, 0.0 };
+    double gFexSimMET[3] = { 0.0, 0.0, 0.0 }, gFexSimMETPhi[3] = { 0.0, 0.0, 0.0 };
+    bool hasGFexSim = true;
+    double sig_metTruthIntSumET = 0.0;
+    for (int g = 0; g < 3; ++g) {
+        gFexSimTree[g] = (TTree*)herFile->Get(gFexSimTreeName[g]);
+        if (gFexSimTree[g]) {
+            gFexSimTree[g]->SetBranchAddress("gSumET",  &gFexSimSumET[g]);
+            gFexSimTree[g]->SetBranchAddress("gMET",    &gFexSimMET[g]);
+            gFexSimTree[g]->SetBranchAddress("gMETPhi", &gFexSimMETPhi[g]);
+        }
+        else hasGFexSim = false;
+    }
+    if (!hasGFexSim) std::cout << "Resimulated gFEX MET trees not found — gFEX MET/SumET shown as n/a\n";
+    if (sumETMode) {
+        metTruthTree->SetBranchAddress("metTruthIntSumET", &sig_metTruthIntSumET);
+    }
+
     // --- Multi-page PDF setup ---
-    TString pdf_ED = outDir + "METEventDisplays.pdf";
+    TString pdf_ED = outDir + (sumETMode ? "SumETEventDisplays.pdf" : "METEventDisplays.pdf");
     TCanvas cEventDisplay("cED", "cED", 800, 700);
     cEventDisplay.Print(pdf_ED + "(");
-    TString pdf_XY = outDir + "METTransverseDisplays.pdf";
+    TString pdf_XY = singlePDF ? pdf_ED : outDir + "METTransverseDisplays.pdf";
     TCanvas cXY("cXY", "cXY", 700, 700);
-    cXY.Print(pdf_XY + "(");
+    if (!sumETMode && !singlePDF) cXY.Print(pdf_XY + "(");
 
     // g/jFEX tower displays live in their own PDFs and draw the same events as
     // METEventDisplays.pdf: they are made inside the accepted-event block, after the
@@ -865,7 +929,7 @@ void callMakeMETEventDisplays(std::string herInputFile,
 
     // Set to true to dump the derived tower geometry (eta ring edges, d(eta), d(phi),
     // granularity regions) for the first event with towers in each collection.
-    const bool debugFexTowerGeometry = true;
+    const bool debugFexTowerGeometry = false;
 
     // gFEX uses the exact grid from LVL1::gTower::getEtaPhi. jFEX has no transcription here, so
     // its geometry is still derived from the first event with towers and cached.
@@ -885,7 +949,7 @@ void callMakeMETEventDisplays(std::string herInputFile,
     // One-shot comparison of the stored eta values against the display grid.
     bool gFexEtaGranularityDone = false;
 
-    const unsigned int maxDisplays = 200;
+    const unsigned int maxDisplays = maxEventDisplays;
     // Far fewer tower pages than MET pages: a tower display paints every tower in the
     // calorimeter, so the PDF gets unmanageably large well before 200 events.
     const unsigned int maxFexTowerDisplays = 10;
@@ -897,14 +961,28 @@ void callMakeMETEventDisplays(std::string herInputFile,
 
         // JZ filter for background, HSTP filter for background (same convention as metAnalysisAndRates.C)
         if (!signalBool && desiredJZSlice >= 0 && sampleJZSliceValues != desiredJZSlice) continue;
-        if (!signalBool && !passHSTPValues) continue;
+        if (!signalBool && !passHSTPValues && backMinTotalMET < 0.0) continue;
 
         // Read MET trees before the background MET/rate filter so we can decide whether to skip
-        gFexMETTree->GetEntry(iEvt);
-        gFexMETNoiseCutTree->GetEntry(iEvt);
-        gFexMETRmsTree->GetEntry(iEvt);
+        // gFexMETTree->GetEntry(iEvt);
+        // gFexMETNoiseCutTree->GetEntry(iEvt);
+        // gFexMETRmsTree->GetEntry(iEvt);
+        for (int g = 0; g < 3; ++g) if (gFexSimTree[g]) gFexSimTree[g]->GetEntry(iEvt);
+        // Resim gFEX into the former AOD variables: X/Y from |MET| and phi = atan2(METy, METx)
+        double* simMET[3][4] = { { &sig_gMET,     &sig_gMETX,     &sig_gMETY,     &sig_gSumET     },
+                                 { &sig_gMET_NC,  &sig_gMETX_NC,  &sig_gMETY_NC,  &sig_gSumET_NC  },
+                                 { &sig_gMET_Rms, &sig_gMETX_Rms, &sig_gMETY_Rms, &sig_gSumET_Rms } };
+        for (int g = 0; g < 3 && hasGFexSim; ++g) {
+            *simMET[g][0] = gFexSimMET[g];
+            *simMET[g][1] = gFexSimMET[g] * std::cos(gFexSimMETPhi[g]);
+            *simMET[g][2] = gFexSimMET[g] * std::sin(gFexSimMETPhi[g]);
+            *simMET[g][3] = gFexSimSumET[g] * gfex_resim_sumet_scale_;
+        }
         jFexMETTree->GetEntry(iEvt);
         metTruthTree->GetEntry(iEvt);
+        // -MET_Truth["Int"] = truth calo MET, as in metAnalysisAndRates.C (redone every event, GetEntry overwrites)
+        sig_metTruthIntX = -sig_metTruthIntX;
+        sig_metTruthIntY = -sig_metTruthIntY;
         // metTruthNonIntX/Y stores the raw sum of non-interacting particle momenta
         // (i.e. Σ p_x of neutrinos / LSPs), which already points in the standard MET
         // direction. The DAOD constraint mpx(NonInt) - mpx(Int) - mpx(IntOut) - mpx(IntMuon) = 0
@@ -912,17 +990,25 @@ void callMakeMETEventDisplays(std::string herInputFile,
         // sign-flipped relative to raw px sums (NOT NonInt). No flip is needed here.
         metTree->GetEntry(iEvt);
 
+        // SumET mode: resim gFEX sums, and the saturation selection (same definition as metAnalysisAndRates.C)
+        // (resim gFEX GetEntry now happens above, for both modes)
+        const bool gepSumETSaturated = (sig_SumTowerET + sig_SumJetET >= gep_sumet_tob_max_gev_);
+        if (sumETMode && saturatedOnly && !gepSumETSaturated) continue;
+
         // --- Build the list of MET algorithms (per-event values) ---
         // jFEX has only a magnitude; truth has no SumET; everything else has full info.
         std::vector<METEntry> mets;
-        mets.push_back({"Truth NonInt", kMagenta+1,  2, sig_metTruthNonInt, sig_metTruthNonIntX, sig_metTruthNonIntY, 0.0, hasTruthNonIntXY, false});
+        mets.push_back({"Truth Int", kMagenta+1,  2, sig_metTruthInt, sig_metTruthIntX, sig_metTruthIntY, 0.0, hasTruthIntXY, false});
+        if (hasGFexSim) {   // resim gFEX
         mets.push_back({"gFEX JwoJ",    kRed,        2, sig_gMET,           sig_gMETX,           sig_gMETY,           sig_gSumET,     true,  true});
         mets.push_back({"gFEX NoiseCut",kPink+7,     2, sig_gMET_NC,        sig_gMETX_NC,        sig_gMETY_NC,        sig_gSumET_NC,  true,  true});
         mets.push_back({"gFEX Rms",     kOrange+1,   2, sig_gMET_Rms,       sig_gMETX_Rms,       sig_gMETY_Rms,       sig_gSumET_Rms, true,  true});
+        }
         mets.push_back({"jFEX",         kCyan+2,     2, sig_jMET,           0.0,                 0.0,                 0.0,            false, false});
         mets.push_back({"GEP Total",    kBlue,       1, sig_TotalMET,       sig_TotalMETX,       sig_TotalMETY,       sig_SumET,      true,  true});
         mets.push_back({"GEP Jet",      kBlack,      2, sig_JetMet,         sig_JetMetX,         sig_JetMetY,         sig_SumJetET,   hasJetMetXY,   hasSumJetET});
         mets.push_back({"GEP Tower",    kGreen+2,    2, sig_TowerMet,       sig_TowerMetX,       sig_TowerMetY,       sig_SumTowerET, hasTowerMetXY, hasSumTowerET});
+        if (sumETMode) mets.clear();   // no phi_MET lines; the SumET page carries the numbers
 
         // Filled by the tower block further down, and read back by the text page so the
         // hottest towers appear under the MET table. Declared here because the text-page
@@ -997,10 +1083,168 @@ void callMakeMETEventDisplays(std::string herInputFile,
             legMET->Draw();
         };
 
+        // --- SumET mode text page: one row per SumET, then the same event info as the MET page ---
+        auto drawSumETTextPage = [&](TCanvas& can, const TString& pdfName) {
+            can.cd();
+            can.Clear();
+
+            TLatex lat;
+            lat.SetTextAlign(13);
+            lat.SetTextSize(0.030);
+            lat.DrawLatexNDC(0.05, 0.95, Form("Event %d   (signal=%s)%s", iEvt, signalBool ? "true" : "false",
+                                              gepSumETSaturated ? "   #color[2]{GEP Total #Sigma E_{T} saturated}" : ""));
+
+            // GEP sums rebuilt from the emulator's inputs: same objects, thresholds and digitization
+            auto digitizedEt = [](double et) {
+                return et >= gep_sumet_tob_max_gev_ ? gep_sumet_tob_max_gev_ - gep_et_lsb_gev_
+                                                    : std::round(et / gep_et_lsb_gev_) * gep_et_lsb_gev_;
+            };
+            int nTowers = 0, nJets = 0;
+            double towerIn = 0.0, jetIn = 0.0, leadTower = 0.0, leadJet = 0.0;
+            const size_t nT = std::min<size_t>(towerEtValues->size(), gep_max_towers_);
+            for (size_t i = 0; i < nT; ++i) {
+                const double e = towerEtValues->at(i);
+                if (e <= towerEtThreshold) continue;
+                ++nTowers; towerIn += digitizedEt(e); leadTower = std::max(leadTower, e);
+            }
+            const size_t nJ = std::min<size_t>(jetEtValues->size(), gep_max_jets_);
+            for (size_t i = 0; i < nJ; ++i) {
+                const double e = jetEtValues->at(i);
+                if (e <= jetEtThreshold) continue;
+                ++nJets; jetIn += digitizedEt(e); leadJet = std::max(leadJet, e);
+            }
+            const bool hasOR = emuTag.find("_OR_") != std::string::npos;   // towers inside jets dropped: not rebuilt here
+            // "wrap": the inputs exceed 13 bits, so the stored sum wrapped; "#neq": disagree otherwise
+            auto inputsCell = [&](double in, double stored) -> std::string {
+                if (in >= gep_sumet_tob_max_gev_)        return std::string(Form("%.2f (wrap)", in));
+                if (std::abs(in - stored) > 1e-6)         return std::string(Form("%.2f (#neq)", in));
+                return std::string(Form("%.2f", in));
+            };
+
+            struct SumETRow { std::string name; Color_t col; std::string val, n, thr, lead, in, sat; };
+            std::vector<SumETRow> rows;
+            rows.push_back({"Truth calo", kMagenta+1, std::string(Form("%.1f", sig_metTruthIntSumET)),
+                            "---", "---", "---", "---", "---"});
+            const char*   gName[3] = { "gFEX JwoJ", "gFEX NoiseCut", "gFEX Rms" };
+            const Color_t gCol[3]  = { kRed, kPink+7, kOrange+1 };
+            for (int g = 0; g < 3; ++g) {
+                const double v = gFexSimSumET[g] * gfex_resim_sumet_scale_;
+                rows.push_back({gName[g], gCol[g], hasGFexSim ? std::string(Form("%.1f", v)) : std::string("n/a"),
+                                "---", "---", "---", "---",
+                                hasGFexSim ? std::string(v >= gfex_sumet_sat_gev_ - 1e-6 ? "yes" : "no") : std::string("---")});
+            }
+            rows.push_back({"GEP Tower", kGreen+2, std::string(Form("%.2f", sig_SumTowerET)), std::string(Form("%d", nTowers)),
+                            std::string(Form("%.1f", towerEtThreshold)), std::string(Form("%.1f", leadTower)),
+                            hasOR ? std::string("n/a (OR)") : inputsCell(towerIn, sig_SumTowerET),
+                            hasOR ? std::string("---") : std::string(towerIn >= gep_sumet_tob_max_gev_ ? "wrap" : "no")});
+            rows.push_back({"GEP Jet", kBlack, std::string(Form("%.2f", sig_SumJetET)), std::string(Form("%d", nJets)),
+                            std::string(Form("%.1f", jetEtThreshold)), std::string(Form("%.1f", leadJet)),
+                            inputsCell(jetIn, sig_SumJetET), std::string(jetIn >= gep_sumet_tob_max_gev_ ? "wrap" : "no")});
+            rows.push_back({"GEP Total", kBlue, std::string(Form("%.2f", sig_SumET)), std::string(Form("%d", nTowers + nJets)),
+                            "---", "---", hasOR ? std::string("n/a (OR)") : inputsCell(towerIn + jetIn, sig_SumET),
+                            std::string(gepSumETSaturated ? "yes" : "no")});
+
+            // Cells at fixed NDC positions, numbers right-aligned (proportional font, as the MET table)
+            const double xName = 0.04, xVal = 0.33, xN = 0.42, xThr = 0.53, xLead = 0.665, xIn = 0.85, xSat = 0.97;
+            auto drawRow = [&](double y, const std::string& name, const std::string& val, const std::string& n,
+                               const std::string& thr, const std::string& lead, const std::string& in,
+                               const std::string& sat) {
+                lat.SetTextAlign(13);
+                lat.DrawLatexNDC(xName, y, name.c_str());
+                lat.SetTextAlign(33);
+                lat.DrawLatexNDC(xVal,  y, val.c_str());
+                lat.DrawLatexNDC(xN,    y, n.c_str());
+                lat.DrawLatexNDC(xThr,  y, thr.c_str());
+                lat.DrawLatexNDC(xLead, y, lead.c_str());
+                lat.DrawLatexNDC(xIn,   y, in.c_str());
+                lat.DrawLatexNDC(xSat,  y, sat.c_str());
+            };
+
+            lat.SetTextSize(0.022);
+            double yText = 0.86;
+            drawRow(yText, "#Sigma E_{T} algorithm", "#Sigma E_{T} [GeV]", "N obj.", "Thr. [GeV]",
+                    "Lead E_{T} [GeV]", "From inputs [GeV]", "Sat.");
+            yText -= 0.035;
+            TLine rule;
+            rule.SetLineColor(kGray+1);
+            rule.DrawLineNDC(xName, yText, xSat, yText);
+            yText -= 0.03;
+            lat.SetTextSize(0.024);
+            for (const SumETRow& r : rows) {
+                lat.SetTextColor(r.col);
+                drawRow(yText, r.name, r.val, r.n, r.thr, r.lead, r.in, r.sat);
+                yText -= 0.045;
+            }
+            lat.SetTextAlign(13);
+            lat.SetTextSize(0.018);
+            lat.SetTextColor(kGray+2);
+            lat.DrawLatexNDC(xName, yText, Form("Towers: %s (first %u),  jets: %s (first %u)",
+                                                towerTreeName.c_str(), gep_max_towers_, jetTreeName.c_str(), gep_max_jets_));
+            yText -= 0.028;
+            lat.DrawLatexNDC(xName, yText, Form("gFEX: resimulated #Sigma E_{T} #times %.0f, saturates at %.0f GeV.  Sat. (GEP Total): Tower + Jet #geq %.0f GeV",
+                                                gfex_resim_sumet_scale_, gfex_sumet_sat_gev_, gep_sumet_tob_max_gev_));
+            yText -= 0.028;
+            lat.DrawLatexNDC(xName, yText, "From inputs: the emulator's objects re-summed at 0.25 GeV;  wrap: beyond 13 bits, stored value wrapped;  #neq: mismatch");
+            lat.SetTextColor(kBlack);
+            yText -= 0.01;
+
+            // Ten hottest gFEX towers, as on the MET page
+            if (!gFexTopTen.empty()) {
+                yText -= 0.015;
+                lat.SetTextSize(0.024);
+                lat.DrawLatexNDC(xName, yText, "10 highest gFEX tower E_{T} [GeV]:");
+                yText -= 0.042;
+                TString rowA, rowB;
+                for (unsigned int i = 0; i < gFexTopTen.size(); ++i) {
+                    TString v = Form("%.2f", gFexTopTen.at(i).et);
+                    TString& row = (i < 5) ? rowA : rowB;
+                    if (row.Length()) row += ",   ";
+                    row += v;
+                }
+                lat.DrawLatexNDC(xName + 0.04, yText, rowA);
+                if (rowB.Length()) {
+                    yText -= 0.038;
+                    lat.DrawLatexNDC(xName + 0.04, yText, rowB);
+                }
+            }
+
+            // Event info, as on the MET page
+            yText -= 0.03;
+            lat.SetTextSize(0.028);
+            if (hasBunchTrain) {
+                std::string sTail = distTailBunchTrainValues  >= 0 ? Form("%d", distTailBunchTrainValues)  : std::string("n/a");
+                std::string sHead = distFrontBunchTrainValues >= 0 ? Form("%d", distFrontBunchTrainValues) : std::string("n/a");
+                lat.DrawLatexNDC(0.05, yText,
+                    Form("Position in bunch train [BCID] (distance from tail, head): (%s, %s)",
+                         sTail.c_str(), sHead.c_str()));
+            } else {
+                lat.DrawLatexNDC(0.05, yText,
+                    "Position in bunch train [BCID] (distance from tail, head): (n/a, n/a)");
+            }
+            yText -= 0.02;
+            if (!signalBool) {
+                yText -= 0.03;
+                lat.DrawLatexNDC(0.05, yText,
+                    Form("Event Weight (Rate Contribution): %.4g",
+                         eventWeightsValues && !eventWeightsValues->empty() ? eventWeightsValues->at(0) : 0.0));
+                yText -= 0.05;
+                lat.DrawLatexNDC(0.05, yText,
+                    Form("JZ Slice: %d, Event Number: %d", sampleJZSliceValues, iEvt));
+            }
+
+            lat.SetTextSize(0.020);
+            lat.SetTextColor(kGray+2);
+            lat.DrawLatexNDC(0.05, 0.05, Form("emu config: %s", emuTag.c_str()));
+            lat.SetTextColor(kBlack);
+
+            can.Print(pdfName);
+        };
+
         // --- Text page: per-algorithm MET table plus the event-level info. Shared by
         //     METEventDisplays.pdf and the g/jFEX tower PDFs, so every display is followed
         //     by the numbers for that event. ---
         auto drawMETTextPage = [&](TCanvas& can, const TString& pdfName) {
+            if (sumETMode) { drawSumETTextPage(can, pdfName); return; }
             can.cd();
             can.Clear();
 
@@ -1136,7 +1380,7 @@ void callMakeMETEventDisplays(std::string herInputFile,
             if (jFexTowerEtValues && !jFexTowerEtValues->empty())
                 colls.push_back({"jFEX towers",           jFexTowerEtValues, kAzure+2, true});
             if (towerEtValues && !towerEtValues->empty())
-                colls.push_back({"Global towers (EtaSK)", towerEtValues,     kGreen+2, false});
+                colls.push_back({globalTowerLabel.c_str(), towerEtValues,    kGreen+2, false});
             if (colls.empty()) return;
 
             double lo = 0.0, hi = 0.0;
@@ -1205,8 +1449,8 @@ void callMakeMETEventDisplays(std::string herInputFile,
 
             // Units cross-check for the gFEX towers.
             //
-            // towerEt() is in MeV (confirmed), so the /1000 HERNTupler applies to it is correct,
-            // matching the jtowerEtMeV() used for jFEX. Kept as a standing check rather than a
+            // L1_gFexEmulatedTowers200 towerEt() is 200 MeV counts, rescaled to GeV by gfex_tower_et_scale_
+            // after GetEntry. Kept as a standing check rather than a
             // one-off: gSumET comes from the xAOD gFexGlobalRoI SumEt(), converted on a separate
             // path, so a ratio that drifts from ~1 means the two have diverged.
             // (For reference, LVL1::gTower::setET divides by 200 to reach the gFEX digit scale —
@@ -1221,8 +1465,8 @@ void callMakeMETEventDisplays(std::string herInputFile,
                 chk.DrawLatexNDC(0.18, 0.66,
                     Form("#Sigma E_{T}(gFEX towers) = %.1f GeV,  gSumET (HER) = %.1f GeV,  ratio = %.3f",
                          sumTow, sig_gSumET, ratio));
-                printf("  gFEX scale check, event %d: sum tower E_T = %.1f GeV, gSumET = %.1f GeV, "
-                       "ratio = %.4f\n", iEvt, sumTow, sig_gSumET, ratio);
+                //printf("  gFEX scale check, event %d: sum tower E_T = %.1f GeV, gSumET = %.1f GeV, "
+                //       "ratio = %.4f\n", iEvt, sumTow, sig_gSumET, ratio);
             }
 
             can.Print(pdfName);
@@ -1357,8 +1601,8 @@ void callMakeMETEventDisplays(std::string herInputFile,
             // the eta-phi plane, so anything well below 100% means the widths are wrong and the
             // blank areas are holes rather than real structure.
             double coverFrac = (totalArea > 0.0) ? 100.0 * coveredArea / totalArea : 0.0;
-            printf("  %s event %d: %d x %d display bins, %.1f%% of the eta-phi area covered\n",
-                   label.c_str(), iEvt, nEtaBins, nPhiBins, coverFrac);
+            //printf("  %s event %d: %d x %d display bins, %.1f%% of the eta-phi area covered\n",
+            //       label.c_str(), iEvt, nEtaBins, nPhiBins, coverFrac);
 
             hTow->Draw("COLZ");
             drawEtaPhiOverlays(geom.etaEdges.front(), geom.etaEdges.back(), /*drawMETLines=*/false);
@@ -1380,11 +1624,13 @@ void callMakeMETEventDisplays(std::string herInputFile,
 
         // Background-only: accept event if EITHER GEP Jet MET or gFEX JwoJ MET is over-reconstructed
         // relative to truth NonInt MET by at least its respective threshold.
-        if (!signalBool) {
-            bool passJet  = (sig_JetMet - sig_metTruthNonInt) >= backMinJetMETOverTruth;
-            bool passGFex = (sig_gMET   - sig_metTruthNonInt) >= backMinGFexMETOverTruth;
+        if (!signalBool && backMinTotalMET < 0.0) {
+            bool passJet  = (sig_JetMet - sig_metTruthInt) >= backMinJetMETOverTruth;
+            bool passGFex = (sig_gMET   - sig_metTruthInt) >= backMinGFexMETOverTruth;
             if (!passJet && !passGFex) continue;
         }
+        // Background, L1 trigger selection: GEP Total MET above the rate-matched threshold
+        if (!signalBool && backMinTotalMET >= 0.0 && !(sig_TotalMET > backMinTotalMET)) continue;
 
         ++nAccepted;
         if (iEvt % 10 == 0) std::cout << "iEvt: " << iEvt << "\n";
@@ -1403,7 +1649,7 @@ void callMakeMETEventDisplays(std::string herInputFile,
         cEventDisplay.Clear();
 
         TH2F* hEvent = new TH2F(Form("hEvent_%d", iEvt),
-                                "GEP MET inputs;#eta;#varphi",
+                                sumETMode ? "GEP #Sigma E_{T} inputs;#eta;#varphi" : "GEP MET inputs;#eta;#varphi",
                                 100, -5, 5,
                                 64, -3.2, 3.2);
 
@@ -1426,7 +1672,7 @@ void callMakeMETEventDisplays(std::string herInputFile,
         TLatex topLat;
         topLat.SetTextSize(0.028);
         topLat.DrawLatexNDC(0.10, 0.95,
-            Form("Event %d   (towers > %.1f GeV, WTA-cone jets > %.1f GeV)",
+            Form("Event %d   (towers > %.1f GeV, calibrated WTA-cone jets > %.1f GeV)",
                  iEvt, towerEtThreshold, jetEtThreshold));
 
         cEventDisplay.Print(pdf_ED);
@@ -1438,29 +1684,32 @@ void callMakeMETEventDisplays(std::string herInputFile,
         // ===================================================================
         if (drawGFexTowers || drawJFexTowers) {
             // Load both collections up front so the E_T distribution page can overlay all three.
-            if (drawGFexTowers) gFexTowersTree->GetEntry(iEvt);
+            if (drawGFexTowers) {
+                gFexTowersTree->GetEntry(iEvt);
+                if (gFexTowerEtValues) for (double& e : *gFexTowerEtValues) e *= gfex_tower_et_scale_;
+            }
             if (drawJFexTowers) jFexTowersTree->GetEntry(iEvt);
 
             int nGlobalNonZero = 0;
             if (towerEtValues)
                 for (double e : *towerEtValues) if (e != 0.0) ++nGlobalNonZero;
-            printf("Event %d tower counts: gFEX = %d, jFEX = %d, global EtaSK = %d (%d with E_T != 0)\n",
+            /*printf("Event %d tower counts: gFEX = %d, jFEX = %d, global EtaSK = %d (%d with E_T != 0)\n",
                    iEvt,
                    gFexTowerEtValues ? (int)gFexTowerEtValues->size() : -1,
                    jFexTowerEtValues ? (int)jFexTowerEtValues->size() : -1,
                    towerEtValues     ? (int)towerEtValues->size()     : -1,
-                   nGlobalNonZero);
+                   nGlobalNonZero);*/
 
             // LVL1::gTowerBuilder reserves 1152 towers and gTowerMakerFromGfexTowers logs
             // "Expected towers 1152" for an xAOD::gFexTowerContainer, which is what
             // L1_gFexEmulatedTowers is. Anything else means the branch is not one entry per gFEX
             // tower, and no display grid can be made to fit it — 1152 is all the cells there are.
             const int kExpectedGFexTowers = 1152;
-            if (gFexTowerEtValues && (int)gFexTowerEtValues->size() != kExpectedGFexTowers)
+            /*if (gFexTowerEtValues && (int)gFexTowerEtValues->size() != kExpectedGFexTowers)
                 printf("  gFEX event %d: container holds %d entries, but a gFexTowerContainer is "
                        "expected to hold %d (%.2f x) — the branch is not one entry per tower\n",
                        iEvt, (int)gFexTowerEtValues->size(), kExpectedGFexTowers,
-                       (double)gFexTowerEtValues->size() / kExpectedGFexTowers);
+                       (double)gFexTowerEtValues->size() / kExpectedGFexTowers);*/
 
             bool drawThisEvent = (nFexTowerDisplays < maxFexTowerDisplays);
 
@@ -1469,17 +1718,17 @@ void callMakeMETEventDisplays(std::string herInputFile,
                 unsigned int nUnplaced = 0;
                 gCells = fexAccumulateCells(gFexTowerGeom, *gFexTowerEtValues,
                                             *gFexTowerEtaValues, *gFexTowerPhiValues, &nUnplaced);
-                if (nUnplaced > 0)
+                /*if (nUnplaced > 0)
                     printf("  gFEX event %d: %u entr(ies) at an eta/phi the grid does not cover\n",
                            iEvt, nUnplaced);
                 printFexCellMultiplicity("gFEX", iEvt, gCells, gFexTowerEtValues->size());
                 if (!gFexEtaGranularityDone) {
                     printFexEtaGranularity("gFEX", *gFexTowerEtaValues, gFexTowerGeom);
                     gFexEtaGranularityDone = true;
-                }
+                }*/
                 std::vector<FexCell> hot = fexTopCells(gCells, 10);
                 gFexTopTen = hot;          // shown under the MET table on the text page
-                printFexTopCells("gFEX", iEvt, hot);
+                //printFexTopCells("gFEX", iEvt, hot);
                 // Kept as raw values rather than filled straight into a histogram: the E_T scale
                 // is one of the things under investigation, so the binning is chosen from the
                 // data once every event has been seen.
@@ -1499,8 +1748,8 @@ void callMakeMETEventDisplays(std::string herInputFile,
                 unsigned int nUnplaced = 0;
                 jCells = fexAccumulateCells(jFexTowerGeom, *jFexTowerEtValues,
                                             *jFexTowerEtaValues, *jFexTowerPhiValues, &nUnplaced);
-                printFexCellMultiplicity("jFEX", iEvt, jCells, jFexTowerEtValues->size());
-                printFexTopCells("jFEX", iEvt, fexTopCells(jCells, 10));
+                //printFexCellMultiplicity("jFEX", iEvt, jCells, jFexTowerEtValues->size());
+                //printFexTopCells("jFEX", iEvt, fexTopCells(jCells, 10));
             }
 
             if (drawThisEvent) {
@@ -1518,6 +1767,7 @@ void callMakeMETEventDisplays(std::string herInputFile,
             }
         }
 
+        if (!sumETMode) {   // SumET mode has no transverse view
         // ===================================================================
         // Page 2a: x-y transverse view — jets as unit vectors at (cos #varphi, sin #varphi)
         // with their E_T labeled at the edge of the unit circle. MET algorithms drawn
@@ -1678,6 +1928,8 @@ void callMakeMETEventDisplays(std::string herInputFile,
         }
 
         cXY.Print(pdf_XY);
+        delete hFrame;
+        } // !sumETMode
 
         // ===================================================================
         // Page 3 (on cEventDisplay): text dump of MET values + rate contribution.
@@ -1685,12 +1937,11 @@ void callMakeMETEventDisplays(std::string herInputFile,
         drawMETTextPage(cEventDisplay, pdf_ED);
 
         delete hEvent;
-        delete hFrame;
     }
 
     // close multi-page PDFs
     cEventDisplay.Print(pdf_ED + ")");
-    cXY.Print(pdf_XY + ")");
+    if (!sumETMode && !singlePDF) cXY.Print(pdf_XY + ")");
     if (drawGFexTowers) cFexTower.Print(pdf_gTow + ")");
     if (drawJFexTowers) cFexTower.Print(pdf_jTow + ")");
 
@@ -1742,8 +1993,8 @@ void callMakeMETEventDisplays(std::string herInputFile,
         hLeadEta.Write();
         fLead.Close();
 
-        printf("Leading gFEX tower: %d events, E_T in [%.3f, %.3f] GeV, mean %.3f — written to %s\n",
-               (int)gFexLeadingTowerEt.size(), loEt, hiEt, hLeadEt.GetMean(), gTowDir.Data());
+        //printf("Leading gFEX tower: %d events, E_T in [%.3f, %.3f] GeV, mean %.3f — written to %s\n",
+        //       (int)gFexLeadingTowerEt.size(), loEt, hiEt, hLeadEt.GetMean(), gTowDir.Data());
     }
 
     std::cout << "MET displays: " << nAccepted << " events, g/jFEX tower displays: "
@@ -1756,9 +2007,49 @@ void makeMETEventDisplays() {
     gErrorIgnoreLevel = kWarning;
 
     // Same input paths used by metAnalysisAndRates.C
-    const std::string sigHER  = "/data/larsonma/GEPHadronicEventReconstruction/ntuples/ZvvHbb_v4/mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_DAOD_NTUPLE_GEP.root";
+    const std::string sigHER_Zvv_Hbb  = "/data/larsonma/GEPHadronicEventReconstruction/ntuples/ZvvHbb_v4/mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_DAOD_NTUPLE_GEP.root";
+    const std::string sigHER_ttbar_semilep_PU0  = "/data/larsonma/GEPHadronicEventReconstruction/ntuples_PU0/ttbar_semilep_v4/mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16128_DAOD_NTUPLE_GEP.root";
+    const std::string sigHER_H_ZZ_4v  = "/data/larsonma/GEPHadronicEventReconstruction/ntuples/ZvvHbb_v4/mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_DAOD_NTUPLE_GEP.root";
     const std::string backHER = "/data/larsonma/GEPHadronicEventReconstruction/ntuples/QCD_Dijet_JZ*_v4/mc21_14TeV_jj_JZ*_e8557_s4422_r16130_DAOD_NTUPLE_GEP.root";
-    const std::string emuDir  = "/data/larsonma/GEPMET/outputNTuplesDev_METv3/";
+    const std::string emuDir  = "/data/larsonma/GEPMET/outputNTuplesDev_METv4_CalibJets/";
+
+    // JZ0 events passing the nominal L1 Total MET trigger at 80 kHz (JZ0-only rates). The 647th-largest
+    // JZ0 TotalMET is 138.00 GeV; TotalMET is 0.25 GeV-digitized, so 641 events are strictly above it.
+    callMakeMETEventDisplays(
+        backHER,
+        emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root",
+        0, false, "JZ0_L1TotalMET80kHz",
+        /*backMinJetMETOverTruth=*/50.0, /*backMinGFexMETOverTruth=*/150.0,
+        /*drawGFexTowers=*/false, /*drawJFexTowers=*/false,
+        /*fexTowerZMin=*/0.0, /*fexTowerZMax=*/0.0, /*fexTowerDumpEvent=*/-2,
+        /*sumETMode=*/false, /*saturatedOnly=*/false,
+        /*backMinTotalMET=*/138.0, /*maxEventDisplays=*/1000, /*singlePDF=*/true);
+
+    // ggF H -> SUEP, SumET mode: the six SumET-study configs, first 200 events and the saturated ones
+    const std::string sigHER_SUEP = "/data/larsonma/GEPHadronicEventReconstruction/ntuples/SUEPs_v4/mc21_14TeV_HtoSUEP_ggH_fullhad_125_3p00_3p00_e8582_s4422_r16130_DAOD_NTUPLE_GEP.root";
+    if (false)  // SUEP SumET + jj displays, off while making the JZ0 trigger displays
+    for (const char* cfg : { "jetEt0_towerEt0_EtaSK", "jetEt0_towerEt0_NoSK", "jetEt0_towerEt2_NoSK",
+                             "jetEt0_towerEt2_EtaSK", "jetEt40_towerEt2_NoSK", "jetEt40_towerEt2_EtaSK" })
+        for (bool saturatedOnly : { false, true }){
+            callMakeMETEventDisplays(
+                sigHER_SUEP,
+                emuDir + "mc21_14TeV_HtoSUEP_ggH_fullhad_125_3p00_3p00_e8582_s4422_r16130_N_Towers_4096_" + cfg + "_NoOR_twrSF1_jetSF1.root",
+                -1, true, "SUEP",
+                /*backMinJetMETOverTruth=*/50.0, /*backMinGFexMETOverTruth=*/150.0,
+                /*drawGFexTowers=*/true, /*drawJFexTowers=*/false,
+                /*fexTowerZMin=*/0.0, /*fexTowerZMax=*/0.0, /*fexTowerDumpEvent=*/-2,
+                /*sumETMode=*/true, saturatedOnly);
+
+                callMakeMETEventDisplays(
+                backHER,
+                emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_" + cfg + "_NoOR_twrSF1_jetSF1.root",
+                -1, true, "jj_1",
+                /*backMinJetMETOverTruth=*/50.0, /*backMinGFexMETOverTruth=*/150.0,
+                /*drawGFexTowers=*/true, /*drawJFexTowers=*/false,
+                /*fexTowerZMin=*/0.0, /*fexTowerZMax=*/0.0, /*fexTowerDumpEvent=*/-2,
+                /*sumETMode=*/false, saturatedOnly);
+        }
+            
 
     // Default signal call: ZvvHbb with the (jetEt=20, towerEt=2, EtaSK_OR, twrSF=1, jetSF=1) config.
     // The trailing arguments turn on the gFEX / jFEX tower display PDFs, which draw the first
@@ -1766,24 +2057,100 @@ void makeMETEventDisplays() {
     // fexTowerZMax = 0 auto-ranges the colour scale to the largest tower in each event;
     // fexTowerDumpEvent = -1 prints every tower position / footprint / E_T for the first
     // displayed event of each collection.
+    if(false){
+        callMakeMETEventDisplays(
+        sigHER_ttbar_semilep_PU0,
+        emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16128_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root",
+        -1, true, "ttbar_semilep_PU0",
+        /*backMinJetMETOverTruth=*/50.0, /*backMinGFexMETOverTruth=*/150.0,
+        /*drawGFexTowers=*/true, /*drawJFexTowers=*/true,
+        /*fexTowerZMin=*/0.0, /*fexTowerZMax=*/0.0, /*fexTowerDumpEvent=*/0);
+
     callMakeMETEventDisplays(
-        sigHER,
-        emuDir + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt15_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root",
+        sigHER_ttbar_semilep_PU0,
+        emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16128_N_Towers_4096_jetEt0_towerEt2_NoSK_NoOR_twrSF1_jetSF1.root",
+        -1, true, "ttbar_semilep_PU0",
+        /*backMinJetMETOverTruth=*/50.0, /*backMinGFexMETOverTruth=*/150.0,
+        /*drawGFexTowers=*/true, /*drawJFexTowers=*/true,
+        /*fexTowerZMin=*/0.0, /*fexTowerZMax=*/0.0, /*fexTowerDumpEvent=*/0);
+
+    callMakeMETEventDisplays(
+        sigHER_ttbar_semilep_PU0,
+        emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16128_N_Towers_4096_jetEt60_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root",
+        -1, true, "ttbar_semilep_PU0",
+        /*backMinJetMETOverTruth=*/50.0, /*backMinGFexMETOverTruth=*/150.0,
+        /*drawGFexTowers=*/true, /*drawJFexTowers=*/true,
+        /*fexTowerZMin=*/0.0, /*fexTowerZMax=*/0.0, /*fexTowerDumpEvent=*/0);
+
+    callMakeMETEventDisplays(
+        sigHER_ttbar_semilep_PU0,
+        emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16128_N_Towers_4096_jetEt60_towerEt2_NoSK_NoOR_twrSF1_jetSF1.root",
+        -1, true, "ttbar_semilep_PU0",
+        /*backMinJetMETOverTruth=*/50.0, /*backMinGFexMETOverTruth=*/150.0,
+        /*drawGFexTowers=*/true, /*drawJFexTowers=*/true,
+        /*fexTowerZMin=*/0.0, /*fexTowerZMax=*/0.0, /*fexTowerDumpEvent=*/0);
+
+
+    callMakeMETEventDisplays(
+        sigHER_Zvv_Hbb,
+        emuDir + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root",
         -1, true, "ZvvHbb",
         /*backMinJetMETOverTruth=*/50.0, /*backMinGFexMETOverTruth=*/150.0,
         /*drawGFexTowers=*/true, /*drawJFexTowers=*/true,
-        /*fexTowerZMin=*/0.0, /*fexTowerZMax=*/0.0, /*fexTowerDumpEvent=*/-1);
+        /*fexTowerZMin=*/0.0, /*fexTowerZMax=*/0.0, /*fexTowerDumpEvent=*/0);
+
+    callMakeMETEventDisplays(
+        sigHER_H_ZZ_4v,
+        emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root",
+        -1, true, "H_ZZ_4v",
+        /*backMinJetMETOverTruth=*/50.0, /*backMinGFexMETOverTruth=*/150.0,
+        /*drawGFexTowers=*/true, /*drawJFexTowers=*/true,
+        /*fexTowerZMin=*/0.0, /*fexTowerZMax=*/0.0, /*fexTowerDumpEvent=*/0);
+
+    callMakeMETEventDisplays(
+        sigHER_H_ZZ_4v,
+        emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_EtaSK_NoOR_twrSF1_jetSF1.root",
+        -1, true, "H_ZZ_4v",
+        /*backMinJetMETOverTruth=*/50.0, /*backMinGFexMETOverTruth=*/150.0,
+        /*drawGFexTowers=*/true, /*drawJFexTowers=*/true,
+        /*fexTowerZMin=*/0.0, /*fexTowerZMax=*/0.0, /*fexTowerDumpEvent=*/0);
+
+    callMakeMETEventDisplays(
+        sigHER_H_ZZ_4v,
+        emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root",
+        -1, true, "H_ZZ_4v",
+        /*backMinJetMETOverTruth=*/50.0, /*backMinGFexMETOverTruth=*/150.0,
+        /*drawGFexTowers=*/true, /*drawJFexTowers=*/true,
+        /*fexTowerZMin=*/0.0, /*fexTowerZMax=*/0.0, /*fexTowerDumpEvent=*/0);
+
+    callMakeMETEventDisplays(
+        sigHER_H_ZZ_4v,
+        emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root",
+        -1, true, "H_ZZ_4v",
+        /*backMinJetMETOverTruth=*/50.0, /*backMinGFexMETOverTruth=*/150.0,
+        /*drawGFexTowers=*/true, /*drawJFexTowers=*/true,
+        /*fexTowerZMin=*/0.0, /*fexTowerZMax=*/0.0, /*fexTowerDumpEvent=*/0);
+
+    callMakeMETEventDisplays(
+        sigHER_H_ZZ_4v,
+        emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt0_EtaSK_NoOR_twrSF1_jetSF1.root",
+        -1, true, "H_ZZ_4v",
+        /*backMinJetMETOverTruth=*/50.0, /*backMinGFexMETOverTruth=*/150.0,
+        /*drawGFexTowers=*/true, /*drawJFexTowers=*/true,
+        /*fexTowerZMin=*/0.0, /*fexTowerZMax=*/0.0, /*fexTowerDumpEvent=*/0);
 
     // Background: JZ1 only. Default filter accepts events where EITHER GEP Jet MET or gFEX JwoJ MET
     // is over-reconstructed vs truth NonInt MET by its respective threshold (50 GeV / 150 GeV).
     // To override, append e.g. /*backMinJetMETOverTruth=*/30.0, /*backMinGFexMETOverTruth=*/100.0
     callMakeMETEventDisplays(
         backHER,
-        emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt15_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root",
+        emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root",
         1, false, "jj_1",
         /*backMinJetMETOverTruth=*/50.0, /*backMinGFexMETOverTruth=*/150.0,
         /*drawGFexTowers=*/true, /*drawJFexTowers=*/true,
-        /*fexTowerZMin=*/0.0, /*fexTowerZMax=*/0.0, /*fexTowerDumpEvent=*/-1);
+        /*fexTowerZMin=*/0.0, /*fexTowerZMax=*/0.0, /*fexTowerDumpEvent=*/0);
+    }
+    
 
     gSystem->Exit(0);
 }

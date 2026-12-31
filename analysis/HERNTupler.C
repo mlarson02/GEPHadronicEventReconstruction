@@ -8,6 +8,7 @@
 #include <fstream>
 #include <string>
 #include <filesystem> // C++17
+#include <map>
 #include <algorithm>
 #include <stdexcept>  // for std::runtime_error
 #include "TFile.h"
@@ -25,6 +26,109 @@ static_assert(jet_phi_bit_length_ == phi_bit_length_, "jet phi code must fill th
 // plots, so this is a no-op stub; the real implementations live in largeRJetAnalysisAndRates.C
 // and metAnalysisAndRates.C.
 void DrawATLASLabel(double /*x*/, double /*y*/, const char* /*status*/) {}
+
+// GEP-only inputs (2026-11-26): every truth/offline/HLT input that used to come from the JETM42 DAOD
+// is read from the GepOutputReader ntuple. DAOD version: cachedScripts/HERNTupler_DAOD_20261126.C
+
+// One jet from a GEP-ntuple <Collection>_{pt,eta,phi,m} branch set (MeV), with the xAOD::Jet
+// accessors used below, so (*jets)[i]->pt() and jet->e() keep working
+struct GepJet {
+    double pt_ = 0., eta_ = 0., phi_ = 0., m_ = 0.;
+    double pt()  const { return pt_; }
+    double eta() const { return eta_; }
+    double phi() const { return phi_; }
+    double m()   const { return m_; }
+    double e()   const { const double p = pt_ * std::cosh(eta_); return std::sqrt(p * p + m_ * m_); }
+    const GepJet* operator->() const { return this; }
+};
+
+// Enables and binds one GEP-ntuple branch; false (and nothing bound) when the file lacks it
+template <typename T>
+bool attachGepBranch(TTree* t, const std::string& name, T* addr) {
+    if (!t->GetBranch(name.c_str())) return false;
+    t->SetBranchStatus(name.c_str(), 1);
+    t->SetBranchAddress(name.c_str(), addr);
+    return true;
+}
+
+// Branch set of one GEP jet collection; get() builds the current entry's jets
+struct GepJetCollection {
+    std::string key;
+    std::vector<float> *pt = nullptr, *eta = nullptr, *phi = nullptr, *m = nullptr;
+    std::vector<GepJet> jets;
+    bool present = false;
+    explicit GepJetCollection(const std::string& k) : key(k) {}
+    bool attach(TTree* t) {
+        present = attachGepBranch(t, key + "_pt", &pt) && attachGepBranch(t, key + "_eta", &eta)
+               && attachGepBranch(t, key + "_phi", &phi) && attachGepBranch(t, key + "_m", &m);
+        return present;
+    }
+    // nullptr when the GEP file lacks the collection
+    const std::vector<GepJet>* get() {
+        if (!present) return nullptr;
+        jets.resize(pt->size());
+        for (size_t i = 0; i < pt->size(); ++i) jets[i] = GepJet{(*pt)[i], (*eta)[i], (*phi)[i], (*m)[i]};
+        return &jets;
+    }
+    // empty (not null) when the GEP file lacks the collection
+    const std::vector<GepJet>* getOrEmpty() {
+        if (!present) { jets.clear(); return &jets; }
+        return get();
+    }
+};
+
+// Z->mumu dimuon: only truth muons of MCTruthClassifier origin ZBoson, when the GEP file has truth_mu_orig
+const bool dimuon_z_origin_only_ = true;
+const int truth_origin_zboson_ = 13;
+
+// HLT small-R PFlow jets: the AODs hold _subresjesgscIS_ftf; v45 GEP ntuples only carry the (empty) _jes_ftf name
+const std::string hlt_small_r_jet_key_ = "HLT_AntiKt4EMPFlowJets_subresjesgscIS_ftf";
+const std::string hlt_small_r_jet_fallback_key_ = "HLT_AntiKt4EMPFlowJets_jes_ftf";
+const std::string hlt_large_r_sd_jet_key_ = "HLT_AntiKt10EMPFlowCSSKSoftDropBeta100Zcut10Jets_jes_ftf";
+
+// All / leading / subleading trees of one jet collection, E_T-sorted [GeV]; Mass branches if withMass
+struct SortedJetTrees {
+    TTree *all = nullptr, *lead = nullptr, *subl = nullptr;
+    unsigned long nEvents = 0, nEventsWithJets = 0;
+    std::vector<unsigned int> etIndex;
+    std::vector<double> et, eta, phi, mass;
+    std::vector<double> leadEt, leadEta, leadPhi, leadMass, sublEt, sublEta, sublPhi, sublMass;
+    void book(const char* allName, const char* leadName, const char* sublName, const char* title, bool withMass) {
+        all = new TTree(allName, title);
+        lead = new TTree(leadName, title);
+        subl = new TTree(sublName, title);
+        all->Branch("EtIndex", &etIndex);
+        all->Branch("Et", &et);       all->Branch("Eta", &eta);       all->Branch("Phi", &phi);
+        lead->Branch("Et", &leadEt);  lead->Branch("Eta", &leadEta);  lead->Branch("Phi", &leadPhi);
+        subl->Branch("Et", &sublEt);  subl->Branch("Eta", &sublEta);  subl->Branch("Phi", &sublPhi);
+        if (withMass) { all->Branch("Mass", &mass); lead->Branch("Mass", &leadMass); subl->Branch("Mass", &sublMass); }
+    }
+    // This event's jets (null = none) into the branch vectors, E_T = E / cosh(eta)
+    void set(const std::vector<GepJet>* jets) {
+        etIndex.clear();
+        for (auto* v : {&et, &eta, &phi, &mass, &leadEt, &leadEta, &leadPhi, &leadMass, &sublEt, &sublEta, &sublPhi, &sublMass}) v->clear();
+        ++nEvents;
+        if (!jets || jets->empty()) return;
+        ++nEventsWithJets;
+        std::vector<std::pair<size_t, double>> order;
+        for (size_t i = 0; i < jets->size(); ++i) order.emplace_back(i, (*jets)[i].e() / (1000.0 * std::cosh((*jets)[i].eta())));
+        std::sort(order.begin(), order.end(), [](const std::pair<size_t, double>& a, const std::pair<size_t, double>& b) { return a.second > b.second; });
+        for (const auto& [i, e] : order) {
+            const GepJet& j = (*jets)[i];
+            etIndex.push_back(static_cast<unsigned int>(i));
+            et.push_back(e); eta.push_back(j.eta()); phi.push_back(j.phi()); mass.push_back(j.m() / 1000.0);
+        }
+        leadEt.push_back(et[0]); leadEta.push_back(eta[0]); leadPhi.push_back(phi[0]); leadMass.push_back(mass[0]);
+        if (et.size() > 1) { sublEt.push_back(et[1]); sublEta.push_back(eta[1]); sublPhi.push_back(phi[1]); sublMass.push_back(mass[1]); }
+    }
+    void fill()  { all->Fill(); lead->Fill(); subl->Fill(); }
+    void write() { all->Write("", TObject::kOverwrite); lead->Write("", TObject::kOverwrite); subl->Write("", TObject::kOverwrite); }
+    void report() const {
+        std::cout << all->GetName() << ": " << nEventsWithJets << " / " << nEvents << " events with jets\n";
+        if (nEvents > 0 && nEventsWithJets == 0)
+            std::cout << "WARNING: " << all->GetName() << " is empty in every event (collection missing or empty in the GEP ntuple)\n";
+    }
+};
 
 
 // Ntupler functions
@@ -100,6 +204,41 @@ const double sumOfEventWeightsByJZSlice_PU140[nJZSlices] = {249750.0,      // JZ
                                                             1.42645e-05,   // JZ8
                                                             6.56804e-08};  // JZ9
 
+// --- mc23 (13.6 TeV) dijet constants, used when is_mc23_ is set ---
+// Generator filter efficiencies and cross sections [b] of DSIDs 801165-801174, e8514 (k-factor 1), from
+// /cvmfs/atlas.cern.ch/repo/sw/database/GroupData/dev/PMGTools/PMGxsecDB_mc23.txt
+const double filterEffienciesByJZSlice_mc23[nJZSlices] = {0.9737051,    // JZ0
+                                                          0.03514140,   // JZ1
+                                                          0.01006532,   // JZ2
+                                                          0.01190834,   // JZ3
+                                                          0.01374945,   // JZ4
+                                                          0.01515749,   // JZ5
+                                                          0.01015106,   // JZ6
+                                                          0.01227484,   // JZ7
+                                                          0.01180640,   // JZ8
+                                                          0.01530923};  // JZ9
+const double crossSectionsByJZSlice_mc23[nJZSlices] = {0.07858,      // JZ0
+                                                       0.0939,       // JZ1
+                                                       0.0025826,    // JZ2
+                                                       2.8528e-5,    // JZ3
+                                                       2.8014e-7,    // JZ4
+                                                       5.1327e-9,    // JZ5
+                                                       2.9765e-10,   // JZ6
+                                                       1.9413e-11,   // JZ7
+                                                       7.9798e-13,   // JZ8
+                                                       2.7822e-14};  // JZ9
+
+// mc23 sums of weights: paste from getSumOfWeights.C(200) and getSumOfWeights.C(140).
+// 0 = not filled yet, which stops the background jobs (see nTupler).
+const double sumOfEventWeightsByJZSlice_mc23[nJZSlices] = {0.0};
+const double sumOfEventWeightsByJZSlice_mc23_PU140[nJZSlices] = {0.0};
+
+// Campaign of the samples being processed, set by the campaign argument of the single-job entry point:
+// false = mc21 (14 TeV), true = mc23 (13.6 TeV)
+bool is_mc23_ = false;
+inline double crossSectionForJZ(int jzSlice)      { return is_mc23_ ? crossSectionsByJZSlice_mc23[jzSlice] : crossSectionsByJZSlice[jzSlice]; }
+inline double filterEfficiencyForJZ(int jzSlice)  { return is_mc23_ ? filterEffienciesByJZSlice_mc23[jzSlice] : filterEffienciesByJZSlice[jzSlice]; }
+
 // --- Reweighting normalization mode --------------------------------------
 // The per-event histogram weight can be normalized in one of two ways:
 //   * Luminosity mode: weights sum to the expected event count for an
@@ -124,16 +263,17 @@ const double targetRate = 30.9e6;
 // Sum of (cross section x filter efficiency) over all JZ slices, in b. Used as
 // the reference cross section sigma_ref that converts targetRate into an
 // effective luminosity in rate mode.
-const double totalEffectiveCrossSection = [] {
+inline double totalEffectiveCrossSection() {
     double sum = 0.0;
     for (unsigned int i = 0; i < nJZSlices; ++i)
-        sum += crossSectionsByJZSlice[i] * filterEffienciesByJZSlice[i];
+        sum += crossSectionForJZ(i) * filterEfficiencyForJZ(i);
     return sum;
-}();
+}
 
 // Select the per-slice sum of event weights (from the CutBookkeeper) for the
 // requested pileup scenario. PU200 is the default; PU140 uses its own samples.
 inline double sumOfEventWeightsForPU(int jzSlice, unsigned int pileup) {
+    if (is_mc23_) return (pileup == 140) ? sumOfEventWeightsByJZSlice_mc23_PU140[jzSlice] : sumOfEventWeightsByJZSlice_mc23[jzSlice];
     return (pileup == 140) ? sumOfEventWeightsByJZSlice_PU140[jzSlice]
                            : sumOfEventWeightsByJZSlice[jzSlice];
 }
@@ -148,7 +288,7 @@ inline double reweightLuminosityForPU(unsigned int pileup) {
 // pileup-independent because the cross sections and filter efficiencies do
 // not depend on pileup; only the sum-of-weights denominator does.
 inline double reweightNormalizationForPU(unsigned int pileup) {
-    return useRateNormalization ? targetRate / totalEffectiveCrossSection
+    return useRateNormalization ? targetRate / totalEffectiveCrossSection()
                                 : reweightLuminosityForPU(pileup);
 }
 
@@ -159,6 +299,7 @@ inline double reweightNormalizationForPU(unsigned int pileup) {
 // PU-suppression variant (none / SK / EtaSK). When enabled, calibrated copies of those jets are
 // written to new *CalibJetsTree trees; the uncalibrated trees are written unchanged.
 // Keep false until the LUTs for the pileup being processed exist: the job aborts if they are missing.
+// Both LUT files were derived from the mc21 (14 TeV) JZ slices; mc23 samples use them too until mc23 LUTs exist.
 const bool apply_gep_jes_calibration_ = true;
 const std::string gep_jes_lut_file_pu200_ = "/data/larsonma/GEPHadronicEventReconstruction/gepJetCalib/PU200/GEP_JES_LUTs.root";
 const std::string gep_jes_lut_file_pu140_ = "/data/larsonma/GEPHadronicEventReconstruction/gepJetCalib/PU140/GEP_JES_LUTs.root";
@@ -191,6 +332,7 @@ inline OutputFiles makeMemPrintFilenames(std::string signalString, bool signalBo
         else if (signalString == "Zmumu") tag = "mc21_14TeV_Zmumu";
         else if (signalString == "StauStauLLP_500_0_10ns") tag = "mc21_14TeV_StauStauLLP_500_0_10ns";
         else if (signalString == "VBF_H_ZZ4nu") tag = "mc21_14TeV_VBFH125_ZZ4nu";
+        else if (signalString == "SUEP_ggH_fullhad_125_3p00_3p00") tag = "mc21_14TeV_HtoSUEP_ggH_fullhad_125_3p00_3p00";
     } else {
         // generic: works for all slices 0..9 etc
         tag = "mc21_14TeV_jj_JZ" + std::to_string(jzSlice);
@@ -229,6 +371,7 @@ std::string makeFileDir(std::string signalString, bool signalBool, int jzSlice) 
         else if (signalString == "Zmumu") return "/data/larsonma/GEPHadronicEventReconstruction/JETM42_DAODs/Zmumu";
         else if (signalString == "StauStauLLP_500_0_10ns") return "/data/larsonma/GEPHadronicEventReconstruction/JETM42_DAODs/StauStauLLP_500_0_10ns";
         else if (signalString == "VBF_H_ZZ4nu") return "/data/larsonma/GEPHadronicEventReconstruction/JETM42_DAODs/VBF_H_ZZ4nu";
+        else if (signalString == "SUEP_ggH_fullhad_125_3p00_3p00") return "/data/larsonma/GEPHadronicEventReconstruction/JETM42_DAODs/SUEPs";
     }
 
     // background path
@@ -267,6 +410,7 @@ TString makeOutputFileNamePU200(std::string signalString, bool signalBool, int j
         else if (signalString == "Zmumu") return outDir + "mc21_14TeV_Zmumu_e8557_s4422_r16130_DAOD_NTUPLE_GEP" + suffix + ".root";
         else if (signalString == "StauStauLLP_500_0_10ns") return outDir + "mc21_14TeV_StauStauLLP_500_0_10ns_e8557_s4422_r16130_DAOD_NTUPLE_GEP" + suffix + ".root";
         else if (signalString == "VBF_H_ZZ4nu") return outDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_DAOD_NTUPLE_GEP" + suffix + ".root";
+        else if (signalString == "SUEP_ggH_fullhad_125_3p00_3p00") return outDir + "mc21_14TeV_HtoSUEP_ggH_fullhad_125_3p00_3p00_e8582_s4422_r16130_DAOD_NTUPLE_GEP" + suffix + ".root";
         else return "";
     }
     else {
@@ -282,12 +426,59 @@ TString makeOutputFileNamePU200(std::string signalString, bool signalBool, int j
 
 }
 
+// mc23 output ntuple name: mc23_13p6TeV_<process>_<e-tags>_s4680_<r-tag>_DAOD_NTUPLE_GEP<suffix>.root. The process
+// part is the mc21 one wherever that sample exists, so the analysis labels resolve unchanged. The r-tag is the pileup
+// marker (r17880 = PU200, r17879 = PU140, r17883 = PU0); ttbar_semilep was really reconstructed with r17882 / r17822_r17881.
+// This is the only place the mc23 names are written down: emulation outputs and file lists take them from the ntuple name.
+TString makeOutputFileNameMC23(const std::string& signalString, bool signalBool, int jzSlice, bool specialJZ0,
+                               const std::string& outputDir, const std::string& fileSuffix, unsigned int pileup) {
+    static const std::map<std::string, std::string> sampleTags = {
+        {"ggF_hh_bbbb",                    "HHbbbb_HLLHC_e8564_e8586"},       // 603404, chhh1p0
+        {"VBF_HHbbbb",                     "HHbbbb_HLLHC_VBF_e8557_e8528"},   // 537540, cvv1
+        {"HH_bbtt",                        "HHbbtt_e8564_e8528"},
+        {"HH_bbyy",                        "HHbbyy_e8564_e8586"},
+        {"ggH_yy",                         "ggH125_yy_e8532_e8528"},
+        {"ZvvHbb",                         "ZvvH125_bb_e8626"},
+        {"VBF_H_ZZ4nu",                    "VBFH125_ZZ4nu_e8564_e8528"},
+        {"ttbar_allhad",                   "ttbar_hdamp258p75_allhad_e8514_e8586"},
+        {"ttbar_semilep",                  "ttbar_hdamp258p75_semilep_e8514_e8586"},
+        {"ttbar_dilep",                    "ttbar_hdamp258p75_dilep_e8514_e8586"},
+        {"Zprime_ttbar_allhad_flatpT",     "flatpT_Zprime_tthad_e8626"},
+        {"Zmumu",                          "Zmumu_e8514_e8586"},
+        {"Zee",                            "Zee_e8514_e8586"},
+        {"Wenu_jets",                      "Wenu_jets_e8514_e8586"},          // 700764, Sherpa 2.2.14 maxHTpTV2
+        {"displaced_dark_photon",          "HAHM_ZdZd4e_110_30_10ns_e8564_e8528"},
+        {"emerging_jets",                  "Zprime2EJs_Ld20_rho40_pi10_Zp1500_l50_e8532_e8528"},
+        {"emerging_jets_Ld20_Zp600_l50",   "Zprime2EJs_Ld20_rho40_pi10_Zp600_l50_e8532_e8528"},
+        {"emerging_jets_Ld10_Zp600_l5",    "Zprime2EJs_Ld10_rho20_pi5_Zp600_l5_e8532_e8528"},
+        {"StauStauLLP_500_0_10ns",         "StauStauLLP_500_0_10ns_e8514_e8586"},
+        {"SUEP_ggH_fullhad_125_3p00_3p00", "HtoSUEP_ggH_fullhad_125_3p00_3p00_e8582_e8586"},  // 802551, HtSumFilter
+        {"GG_rpv_UDB_200_squarks",         "GG_rpv_UDB_200_squarks_e8514_e8528"},
+        {"ggH250_tautau_hadhad",           "ggH250_tautau_hadhad_e8566_e8528"},
+        {"SVJ_leptonic_rinv3_750",         "SVJLschan_rinv3_750_e8531_e8586"},
+        {"SVJ_leptonic_rinv7_750",         "SVJLschan_rinv7_750_e8531_e8586"}};
+
+    std::string sample;
+    if (signalBool) {
+        const auto it = sampleTags.find(signalString);
+        if (it == sampleTags.end()) throw std::out_of_range("no mc23 output name for signal string '" + signalString + "'");
+        sample = it->second;
+    } else {
+        if (jzSlice < 0 || jzSlice > 9) throw std::out_of_range("jzSlice must be between 0 and 9");
+        sample = std::string(specialJZ0 ? "jj_noHSTP_JZ" : "jj_JZ") + std::to_string(jzSlice) + "_e8514_e8586";
+    }
+    const std::string outDir = (outputDir.empty() || outputDir.back() == '/') ? outputDir : outputDir + "/";
+    const std::string rTag   = pileup == 140 ? "r17879" : (pileup == 0 ? "r17883" : "r17880");
+    return TString(outDir + "mc23_13p6TeV_" + sample + "_s4680_" + rTag + "_DAOD_NTUPLE_GEP" + fileSuffix + ".root");
+}
+
 // Helper function to get output ntuple file name.
 // The reconstruction tag encodes the pileup scenario: PU200 samples are r16130,
 // PU140 samples r16129. Keeping it in the filename is what makes the two ntuple
 // sets distinguishable downstream, where the emulation and analysis stages key
 // off the file name rather than the directory it sits in.
 TString makeOutputFileName(std::string signalString, bool signalBool, int jzSlice, unsigned int algoVersion, bool specialJZ0 = false, std::string outputDirOverride = "", std::string fileSuffix = "", unsigned int pileup = 200) {
+    if (is_mc23_) return makeOutputFileNameMC23(signalString, signalBool, jzSlice, specialJZ0, outputDirOverride, fileSuffix, pileup);
     TString name = makeOutputFileNamePU200(signalString, signalBool, jzSlice, algoVersion, specialJZ0, outputDirOverride, fileSuffix);
     if (pileup == 140) name.ReplaceAll("_r16130_", "_r16129_");
     return name;
@@ -342,7 +533,8 @@ float delta_R(float eta1, float phi1, float eta2, float phi2) {
     return sqrt(deta*deta + dphi*dphi);
 }
 
-// Recursively find first non-Higgs daughters
+// Recursively find first non-Higgs daughters -- disabled: xAOD truth helper, unused with GEP-only inputs
+/*
 void find_non_higgs_daughters(const xAOD::TruthParticle* particle,
                               std::vector<const xAOD::TruthParticle*>& result) {
     if (!particle) return;
@@ -358,6 +550,7 @@ void find_non_higgs_daughters(const xAOD::TruthParticle* particle,
         find_non_higgs_daughters(particle->child(i), result);
     }
 }
+*/
 
 
 // WTACone jets after the JES calibration, sorted by calibrated E_T. EtRaw keeps each jet's
@@ -509,16 +702,21 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
                   << ", normalization = " << reweightNormalizationForPU(pileup) << " b^-1";
         if (useRateNormalization)
             std::cout << " (targetRate " << targetRate / 1e6 << " MHz / sigma_ref "
-                      << totalEffectiveCrossSection << " b)";
+                      << totalEffectiveCrossSection() << " b)";
         std::cout << "\n";
         if (!signalBool) {
-            const double sliceRate = crossSectionsByJZSlice[jzSlice] * filterEffienciesByJZSlice[jzSlice]
+            const double sliceRate = crossSectionForJZ(jzSlice) * filterEfficiencyForJZ(jzSlice)
                                      * reweightNormalizationForPU(pileup);
             std::cout << "[norm] JZ" << jzSlice
-                      << ": xsec x filterEff = " << crossSectionsByJZSlice[jzSlice] * filterEffienciesByJZSlice[jzSlice] << " b"
+                      << ": xsec x filterEff = " << crossSectionForJZ(jzSlice) * filterEfficiencyForJZ(jzSlice) << " b"
                       << ", sumOfWeights = " << sumOfEventWeightsForPU(jzSlice, pileup) << "\n"
                       << "[norm] JZ" << jzSlice << " expected sum of weights over all events = "
                       << sliceRate << " Hz\n";
+            if (sumOfEventWeightsForPU(jzSlice, pileup) <= 0.0) {
+                std::cerr << "[norm] FATAL: no sum of weights for JZ" << jzSlice << " at PU" << pileup
+                          << "; run getSumOfWeights.C and paste its array into HERNTupler.C\n";
+                gSystem->Exit(1);
+            }
         }
     }
     //xAOD::Init().ignore();
@@ -548,7 +746,7 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
         // agree. The tower, cone-jet and MET prints are unaffected -- none of them
         // depends on the large-R jet algorithm.
         specificGepFile  = runDir + "outputGEPNtuple_WithJetTagger_v3Algo_GEPMETValidation.root";
-        // DAOD_JETM42 paired with the same sample.
+        // DAOD_JETM42 paired with the same sample (no longer read: GEP-only inputs).
         specificDaodFile = "/data/larsonma/TrigGepPerfValidation/mc21_14TeV.603277.PhPy8EG_PDF4LHC21_HHbbbb_HLLHC_chhh1p0.recon.AOD.e8564_s4422_r16130/DAOD_JETM42.merged_HHbbbb_1kEvent_TrigGepPerf_Validation_DAOD.root";
         writeDatFiles    = true;
         std::cout << "[trigGepPerfValidation] v" << algoVersion
@@ -683,29 +881,36 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
     TTree* gepLeadingWTAConeBasicClustersSKJetsTree = new TTree("gepLeadingWTAConeBasicClustersSKJetsTree", "Tree storing event-wise Pt, Eta, Phi, Mass, NConstituents");
     TTree* gepSubleadingWTAConeBasicClustersSKJetsTree = new TTree("gepSubleadingWTAConeBasicClustersSKJetsTree", "Tree storing event-wise Pt, Eta, Phi, Mass, NConstituents");
     //TTree* topo422Tree = new TTree("topo422Tree", "Tree storing event-wise Et, Eta, Phi");  // disabled: topo422 clusters no longer written out
-    TTree* gFexSRJTree = new TTree("gFexSRJTree", "Tree storing event-wise Et, Eta, Phi");
-    TTree* gFexLeadingSRJTree = new TTree("gFexLeadingSRJTree", "Tree storing event-wise Et, Eta, Phi");
-    TTree* gFexSubleadingSRJTree = new TTree("gFexSubleadingSRJTree", "Tree storing event-wise Et, Eta, Phi");
-    TTree* gFexLRJTree = new TTree("gFexLRJTree", "Tree storing event-wise Et, Eta, Phi");
-    TTree* gFexLeadingLRJTree = new TTree("gFexLeadingLRJTree", "Tree storing event-wise Et, Eta, Phi");
-    TTree* gFexSubleadingLRJTree = new TTree("gFexSubleadingLRJTree", "Tree storing event-wise Et, Eta, Phi");
+    //TTree* gFexSRJTree = new TTree("gFexSRJTree", "Tree storing event-wise Et, Eta, Phi");  // disabled: AOD FEX dropped (GEP-only inputs)
+    //TTree* gFexLeadingSRJTree = new TTree("gFexLeadingSRJTree", "Tree storing event-wise Et, Eta, Phi");  // disabled: AOD FEX dropped (GEP-only inputs)
+    //TTree* gFexSubleadingSRJTree = new TTree("gFexSubleadingSRJTree", "Tree storing event-wise Et, Eta, Phi");  // disabled: AOD FEX dropped (GEP-only inputs)
+    //TTree* gFexLRJTree = new TTree("gFexLRJTree", "Tree storing event-wise Et, Eta, Phi");  // disabled: AOD FEX dropped (GEP-only inputs)
+    //TTree* gFexLeadingLRJTree = new TTree("gFexLeadingLRJTree", "Tree storing event-wise Et, Eta, Phi");  // disabled: AOD FEX dropped (GEP-only inputs)
+    //TTree* gFexSubleadingLRJTree = new TTree("gFexSubleadingLRJTree", "Tree storing event-wise Et, Eta, Phi");  // disabled: AOD FEX dropped (GEP-only inputs)
     TTree* inTimeAntiKt4TruthJetsTree = new TTree("inTimeAntiKt4TruthJetsTree", "Tree storing event-wise Et, eta phi");
     TTree* leadingInTimeAntiKt4TruthJetsTree = new TTree("leadingInTimeAntiKt4TruthJetsTree", "Tree storing event-wise Et, eta phi");
     TTree* subleadingInTimeAntiKt4TruthJetsTree = new TTree("subleadingInTimeAntiKt4TruthJetsTree", "Tree storing event-wise Et, eta phi");
     TTree* outOfTimeAntiKt4TruthJetsTree = new TTree("outOfTimeAntiKt4TruthJetsTree", "Tree storing event-wise Et, eta phi");
     TTree* leadingOutOfTimeAntiKt4TruthJetsTree = new TTree("leadingOutOfTimeAntiKt4TruthJetsTree", "Tree storing event-wise Et, eta phi");
     TTree* subleadingOutOfTimeAntiKt4TruthJetsTree = new TTree("subleadingOutOfTimeAntiKt4TruthJetsTree", "Tree storing event-wise Et, eta phi");
-    TTree* jFexSRJTree = new TTree("jFexSRJTree", "Tree storing event-wise Et, Eta, Phi");
-    TTree* jFexLeadingSRJTree = new TTree("jFexLeadingSRJTree", "Tree storing event-wise Et, Eta, Phi");
-    TTree* jFexSubleadingSRJTree = new TTree("jFexSubleadingSRJTree", "Tree storing event-wise Et, Eta, Phi");
-    TTree* jFexLRJTree = new TTree("jFexLRJTree", "Tree storing event-wise Et, Eta, Phi");
-    TTree* jFexLeadingLRJTree = new TTree("jFexLeadingLRJTree", "Tree storing event-wise Et, Eta, Phi");
-    TTree* jFexSubleadingLRJTree = new TTree("jFexSubleadingLRJTree", "Tree storing event-wise Et, Eta, Phi");
+    //TTree* jFexSRJTree = new TTree("jFexSRJTree", "Tree storing event-wise Et, Eta, Phi");  // disabled: AOD FEX dropped (GEP-only inputs)
+    //TTree* jFexLeadingSRJTree = new TTree("jFexLeadingSRJTree", "Tree storing event-wise Et, Eta, Phi");  // disabled: AOD FEX dropped (GEP-only inputs)
+    //TTree* jFexSubleadingSRJTree = new TTree("jFexSubleadingSRJTree", "Tree storing event-wise Et, Eta, Phi");  // disabled: AOD FEX dropped (GEP-only inputs)
+    //TTree* jFexLRJTree = new TTree("jFexLRJTree", "Tree storing event-wise Et, Eta, Phi");  // disabled: AOD FEX dropped (GEP-only inputs)
+    //TTree* jFexLeadingLRJTree = new TTree("jFexLeadingLRJTree", "Tree storing event-wise Et, Eta, Phi");  // disabled: AOD FEX dropped (GEP-only inputs)
+    //TTree* jFexSubleadingLRJTree = new TTree("jFexSubleadingLRJTree", "Tree storing event-wise Et, Eta, Phi");  // disabled: AOD FEX dropped (GEP-only inputs)
     TTree* gFexEmulatedTowersTree = new TTree("gFexEmulatedTowersTree", "Tree storing event-wise Et, Eta, Phi (gFEX emulated towers)");
     TTree* jFexEmulatedTowersTree = new TTree("jFexEmulatedTowersTree", "Tree storing event-wise Et, Eta, Phi (jFEX emulated towers)");
     TTree* hltAntiKt4EMTopoJetsTree = new TTree("hltAntiKt4EMTopoJetsTree", "Tree storing event-wise Et, Eta, Phi");
     TTree* leadingHltAntiKt4EMTopoJetsTree = new TTree("leadingHltAntiKt4EMTopoJetsTree", "Tree storing event-wise Et, Eta, Phi");
     TTree* subleadingHltAntiKt4EMTopoJetsTree = new TTree("subleadingHltAntiKt4EMTopoJetsTree", "Tree storing event-wise Et, Eta, Phi");
+    // HLT PFlow small-R and CSSK SoftDrop large-R jets (GepOutputReader --AODjets HLT_*)
+    SortedJetTrees hltAntiKt4EMPFlowJetTrees, hltAntiKt10EMPFlowCSSKSDJetTrees;
+    hltAntiKt4EMPFlowJetTrees.book("hltAntiKt4EMPFlowJetsTree", "leadingHltAntiKt4EMPFlowJetsTree", "subleadingHltAntiKt4EMPFlowJetsTree",
+                                   "Tree storing event-wise Et, Eta, Phi (HLT AntiKt4 EMPFlow jets)", false);
+    hltAntiKt10EMPFlowCSSKSDJetTrees.book("hltAntiKt10EMPFlowCSSKSoftDropJetsTree", "leadingHltAntiKt10EMPFlowCSSKSoftDropJetsTree",
+                                          "subleadingHltAntiKt10EMPFlowCSSKSoftDropJetsTree",
+                                          "Tree storing event-wise Et, Eta, Phi, Mass (HLT AntiKt10 EMPFlow CSSK SoftDrop jets)", true);
     TTree* recoAntiKt10UFOCSSKJets = new TTree("recoAntiKt10UFOCSSKJets", "Tree storing event-wise Et, Eta, Phi");
     TTree* leadingRecoAntiKt10UFOCSSKJets = new TTree("leadingRecoAntiKt10UFOCSSKJets", "Tree storing event-wise Et, Eta, Phi");
     TTree* subleadingRecoAntiKt10UFOCSSKJets = new TTree("subleadingRecoAntiKt10UFOCSSKJets", "Tree storing event-wise Et, Eta, Phi");
@@ -721,9 +926,9 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
     TTree* truthAntiKt4TruthDressedWZJets = new TTree("truthAntiKt4TruthDressedWZJets", "Tree storing event-wise Et, Eta, Phi");
     TTree* leadingTruthAntiKt4TruthDressedWZJets = new TTree("leadingTruthAntiKt4TruthDressedWZJets", "Tree storing event-wise Et, Eta, Phi");
     TTree* subleadingTruthAntiKt4TruthDressedWZJets = new TTree("subleadingTruthAntiKt4TruthDressedWZJets", "Tree storing event-wise Et, Eta, Phi");
-    TTree* gFexMETTree             = new TTree("gFexMETTree",             "Tree storing event-wise gFEX MET quantities");
-    TTree* gFexMETNoiseCutTree     = new TTree("gFexMETNoiseCutTree",     "Tree storing event-wise gFEX MET quantities (NoiseCut)");
-    TTree* gFexMETRmsTree          = new TTree("gFexMETRmsTree",          "Tree storing event-wise gFEX MET quantities (Rms)");
+    //TTree* gFexMETTree             = new TTree("gFexMETTree",             "Tree storing event-wise gFEX MET quantities");  // disabled: AOD FEX dropped (GEP-only inputs)
+    //TTree* gFexMETNoiseCutTree     = new TTree("gFexMETNoiseCutTree",     "Tree storing event-wise gFEX MET quantities (NoiseCut)");  // disabled: AOD FEX dropped (GEP-only inputs)
+    //TTree* gFexMETRmsTree          = new TTree("gFexMETRmsTree",          "Tree storing event-wise gFEX MET quantities (Rms)");  // disabled: AOD FEX dropped (GEP-only inputs)
     TTree* metTruthTree            = new TTree("metTruthTree",            "Tree storing event-wise truth MET quantities");
     // TTree* metCoreAntiKt4EMTopoTree  = new TTree("metCoreAntiKt4EMTopoTree",  "Tree storing event-wise reco core MET quantities (AntiKt4EMTopo)");
     // TTree* metCoreAntiKt4EMPFlowTree = new TTree("metCoreAntiKt4EMPFlowTree", "Tree storing event-wise reco core MET quantities (AntiKt4EMPFlow)");
@@ -786,7 +991,8 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
     std::vector<double> mcEventWeights;
     double sumOfWeightsForSample;
     int sampleJZSlice;
-    int gepRunNumberIn = 0, gepEventNumberIn = 0;
+    int gepRunNumberIn = 0;
+    ULong_t gepEventNumberIn = 0;  // uint64_t in GepOutputReader since 09-21 (an int fails SetBranchAddress)
     int gepRunNumberOut = 0, gepEventNumberOut = 0;
     std::vector<double> eventWeights;
     bool passHSTP = true;
@@ -1041,6 +1247,8 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
     double gFexMETJwoJSim = 0.0, gFexMETPhiJwoJSim = 0.0, gFexSumETJwoJSim = 0.0;
     double gFexMETNoiseCutSim = 0.0, gFexMETPhiNoiseCutSim = 0.0, gFexSumETNoiseCutSim = 0.0;
     double gFexMETRmsSim = 0.0, gFexMETPhiRmsSim = 0.0, gFexSumETRmsSim = 0.0;
+    // Sim gFEX JwoJ hard (MHT) / soft (MST) components [GeV]; -999 when absent from the GEP ntuple
+    double gFexMHXJwoJSim = -999.0, gFexMHYJwoJSim = -999.0, gFexMSXJwoJSim = -999.0, gFexMSYJwoJSim = -999.0;
     double jFexMET = 0.0;
 
     // In time anti-kt 4 truth jets vectors
@@ -1081,7 +1289,7 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
     eventInfoTree->Branch("dimuonPhi", &dimuonPhi);
     eventInfoTree->Branch("dimuonMass", &dimuonMass);
     eventInfoTree->Branch("nTruthMuons", &nTruthMuons);
-    eventInfoTree->Branch("nPrimaryVertices", &nPrimaryVertices);
+    //eventInfoTree->Branch("nPrimaryVertices", &nPrimaryVertices);  // disabled: no primary vertices in the GEP ntuple
     eventInfoTree->Branch("actualInteractionsPerCrossing",  &actualInteractionsPerCrossing);
     eventInfoTree->Branch("averageInteractionsPerCrossing", &averageInteractionsPerCrossing);
 
@@ -1487,36 +1695,36 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
     //topo422Tree->Branch("Phi", &topo422PhiValues);
 
     // gFexSRJTree
-    gFexSRJTree->Branch("EtIndex", &gFexSRJEtIndexValues);
-    gFexSRJTree->Branch("Et", &gFexSRJEtValues);
-    gFexSRJTree->Branch("Eta", &gFexSRJEtaValues);
-    gFexSRJTree->Branch("Phi", &gFexSRJPhiValues);
+    //gFexSRJTree->Branch("EtIndex", &gFexSRJEtIndexValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexSRJTree->Branch("Et", &gFexSRJEtValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexSRJTree->Branch("Eta", &gFexSRJEtaValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexSRJTree->Branch("Phi", &gFexSRJPhiValues);  // disabled: AOD FEX dropped (GEP-only inputs)
 
     // gFexLeadingSRJTree
-    gFexLeadingSRJTree->Branch("Et", &gFexSRJLeadingEtValues);
-    gFexLeadingSRJTree->Branch("Eta", &gFexSRJLeadingEtaValues);
-    gFexLeadingSRJTree->Branch("Phi", &gFexSRJLeadingPhiValues);
+    //gFexLeadingSRJTree->Branch("Et", &gFexSRJLeadingEtValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexLeadingSRJTree->Branch("Eta", &gFexSRJLeadingEtaValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexLeadingSRJTree->Branch("Phi", &gFexSRJLeadingPhiValues);  // disabled: AOD FEX dropped (GEP-only inputs)
 
     // gFexSubleadingSRJTree
-    gFexSubleadingSRJTree->Branch("Et", &gFexSRJSubleadingEtValues);
-    gFexSubleadingSRJTree->Branch("Eta", &gFexSRJSubleadingEtaValues);
-    gFexSubleadingSRJTree->Branch("Phi", &gFexSRJSubleadingPhiValues);
+    //gFexSubleadingSRJTree->Branch("Et", &gFexSRJSubleadingEtValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexSubleadingSRJTree->Branch("Eta", &gFexSRJSubleadingEtaValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexSubleadingSRJTree->Branch("Phi", &gFexSRJSubleadingPhiValues);  // disabled: AOD FEX dropped (GEP-only inputs)
 
     // gFexLRJTree
-    gFexLRJTree->Branch("EtIndex", &gFexLRJEtIndexValues);
-    gFexLRJTree->Branch("Et", &gFexLRJEtValues);
-    gFexLRJTree->Branch("Eta", &gFexLRJEtaValues);
-    gFexLRJTree->Branch("Phi", &gFexLRJPhiValues);
+    //gFexLRJTree->Branch("EtIndex", &gFexLRJEtIndexValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexLRJTree->Branch("Et", &gFexLRJEtValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexLRJTree->Branch("Eta", &gFexLRJEtaValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexLRJTree->Branch("Phi", &gFexLRJPhiValues);  // disabled: AOD FEX dropped (GEP-only inputs)
 
     // gFexLeadingLRJTree
-    gFexLeadingLRJTree->Branch("Et", &gFexLRJLeadingEtValues);
-    gFexLeadingLRJTree->Branch("Eta", &gFexLRJLeadingEtaValues);
-    gFexLeadingLRJTree->Branch("Phi", &gFexLRJLeadingPhiValues);
+    //gFexLeadingLRJTree->Branch("Et", &gFexLRJLeadingEtValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexLeadingLRJTree->Branch("Eta", &gFexLRJLeadingEtaValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexLeadingLRJTree->Branch("Phi", &gFexLRJLeadingPhiValues);  // disabled: AOD FEX dropped (GEP-only inputs)
 
     // gFexSubleadingLRJTree
-    gFexSubleadingLRJTree->Branch("Et", &gFexLRJSubleadingEtValues);
-    gFexSubleadingLRJTree->Branch("Eta", &gFexLRJSubleadingEtaValues);
-    gFexSubleadingLRJTree->Branch("Phi", &gFexLRJSubleadingPhiValues);
+    //gFexSubleadingLRJTree->Branch("Et", &gFexLRJSubleadingEtValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexSubleadingLRJTree->Branch("Eta", &gFexLRJSubleadingEtaValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexSubleadingLRJTree->Branch("Phi", &gFexLRJSubleadingPhiValues);  // disabled: AOD FEX dropped (GEP-only inputs)
 
     // inTimeAntiKt4TruthJetsTree
     inTimeAntiKt4TruthJetsTree->Branch("EtIndex", &inTimeAntiKt4TruthSRJEtIndexValues);
@@ -1551,36 +1759,36 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
     subleadingOutOfTimeAntiKt4TruthJetsTree->Branch("Phi", &outOfTimeAntiKt4TruthSRJSubleadingPhiValues);
 
     // jFexSRJTree
-    jFexSRJTree->Branch("EtIndex", &jFexSRJEtIndexValues);
-    jFexSRJTree->Branch("Et", &jFexSRJEtValues);
-    jFexSRJTree->Branch("Eta", &jFexSRJEtaValues);
-    jFexSRJTree->Branch("Phi", &jFexSRJPhiValues);
+    //jFexSRJTree->Branch("EtIndex", &jFexSRJEtIndexValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexSRJTree->Branch("Et", &jFexSRJEtValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexSRJTree->Branch("Eta", &jFexSRJEtaValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexSRJTree->Branch("Phi", &jFexSRJPhiValues);  // disabled: AOD FEX dropped (GEP-only inputs)
 
     // jFexLeadingSRJTree
-    jFexLeadingSRJTree->Branch("Et", &jFexSRJLeadingEtValues);
-    jFexLeadingSRJTree->Branch("Eta", &jFexSRJLeadingEtaValues);
-    jFexLeadingSRJTree->Branch("Phi", &jFexSRJLeadingPhiValues);
+    //jFexLeadingSRJTree->Branch("Et", &jFexSRJLeadingEtValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexLeadingSRJTree->Branch("Eta", &jFexSRJLeadingEtaValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexLeadingSRJTree->Branch("Phi", &jFexSRJLeadingPhiValues);  // disabled: AOD FEX dropped (GEP-only inputs)
 
     // jFexSubleadingSRJTree
-    jFexSubleadingSRJTree->Branch("Et", &jFexSRJSubleadingEtValues);
-    jFexSubleadingSRJTree->Branch("Eta", &jFexSRJSubleadingEtaValues);
-    jFexSubleadingSRJTree->Branch("Phi", &jFexSRJSubleadingPhiValues);
+    //jFexSubleadingSRJTree->Branch("Et", &jFexSRJSubleadingEtValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexSubleadingSRJTree->Branch("Eta", &jFexSRJSubleadingEtaValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexSubleadingSRJTree->Branch("Phi", &jFexSRJSubleadingPhiValues);  // disabled: AOD FEX dropped (GEP-only inputs)
 
     // jFexLRJTree
-    jFexLRJTree->Branch("EtIndex", &jFexLRJEtIndexValues);
-    jFexLRJTree->Branch("Et", &jFexLRJEtValues);
-    jFexLRJTree->Branch("Eta", &jFexLRJEtaValues);
-    jFexLRJTree->Branch("Phi", &jFexLRJPhiValues);
+    //jFexLRJTree->Branch("EtIndex", &jFexLRJEtIndexValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexLRJTree->Branch("Et", &jFexLRJEtValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexLRJTree->Branch("Eta", &jFexLRJEtaValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexLRJTree->Branch("Phi", &jFexLRJPhiValues);  // disabled: AOD FEX dropped (GEP-only inputs)
 
     // jFexLeadingLRJTree
-    jFexLeadingLRJTree->Branch("Et", &jFexLRJLeadingEtValues);
-    jFexLeadingLRJTree->Branch("Eta", &jFexLRJLeadingEtaValues);
-    jFexLeadingLRJTree->Branch("Phi", &jFexLRJLeadingPhiValues);
+    //jFexLeadingLRJTree->Branch("Et", &jFexLRJLeadingEtValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexLeadingLRJTree->Branch("Eta", &jFexLRJLeadingEtaValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexLeadingLRJTree->Branch("Phi", &jFexLRJLeadingPhiValues);  // disabled: AOD FEX dropped (GEP-only inputs)
 
     // jFexSubleadingLRJTree
-    jFexSubleadingLRJTree->Branch("Et", &jFexLRJSubleadingEtValues);
-    jFexSubleadingLRJTree->Branch("Eta", &jFexLRJSubleadingEtaValues);
-    jFexSubleadingLRJTree->Branch("Phi", &jFexLRJSubleadingPhiValues);
+    //jFexSubleadingLRJTree->Branch("Et", &jFexLRJSubleadingEtValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexSubleadingLRJTree->Branch("Eta", &jFexLRJSubleadingEtaValues);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexSubleadingLRJTree->Branch("Phi", &jFexLRJSubleadingPhiValues);  // disabled: AOD FEX dropped (GEP-only inputs)
 
     // jFexSRJSimTree
     jFexSRJSimTree->Branch("EtIndex", &jFexSRJSimEtIndexValues);
@@ -1761,26 +1969,26 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
     }
 
     // gFexMETTree branches (one scalar value per event)
-    gFexMETTree->Branch("gMHX",   &gMHX);
-    gFexMETTree->Branch("gMHY",   &gMHY);
-    gFexMETTree->Branch("gMSX",   &gMSX);
-    gFexMETTree->Branch("gMSY",   &gMSY);
-    gFexMETTree->Branch("gMETX",  &gMETX);
-    gFexMETTree->Branch("gMETY",  &gMETY);
-    gFexMETTree->Branch("gMET",   &gMET);
-    gFexMETTree->Branch("gSumET", &gSumET);
+    //gFexMETTree->Branch("gMHX",   &gMHX);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexMETTree->Branch("gMHY",   &gMHY);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexMETTree->Branch("gMSX",   &gMSX);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexMETTree->Branch("gMSY",   &gMSY);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexMETTree->Branch("gMETX",  &gMETX);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexMETTree->Branch("gMETY",  &gMETY);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexMETTree->Branch("gMET",   &gMET);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexMETTree->Branch("gSumET", &gSumET);  // disabled: AOD FEX dropped (GEP-only inputs)
 
     // gFexMETNoiseCutTree branches
-    gFexMETNoiseCutTree->Branch("gMETX",  &gMETX_NC);
-    gFexMETNoiseCutTree->Branch("gMETY",  &gMETY_NC);
-    gFexMETNoiseCutTree->Branch("gMET",   &gMET_NC);
-    gFexMETNoiseCutTree->Branch("gSumET", &gSumET_NC);
+    //gFexMETNoiseCutTree->Branch("gMETX",  &gMETX_NC);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexMETNoiseCutTree->Branch("gMETY",  &gMETY_NC);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexMETNoiseCutTree->Branch("gMET",   &gMET_NC);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexMETNoiseCutTree->Branch("gSumET", &gSumET_NC);  // disabled: AOD FEX dropped (GEP-only inputs)
 
     // gFexMETRmsTree branches
-    gFexMETRmsTree->Branch("gMETX",  &gMETX_Rms);
-    gFexMETRmsTree->Branch("gMETY",  &gMETY_Rms);
-    gFexMETRmsTree->Branch("gMET",   &gMET_Rms);
-    gFexMETRmsTree->Branch("gSumET", &gSumET_Rms);
+    //gFexMETRmsTree->Branch("gMETX",  &gMETX_Rms);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexMETRmsTree->Branch("gMETY",  &gMETY_Rms);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexMETRmsTree->Branch("gMET",   &gMET_Rms);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexMETRmsTree->Branch("gSumET", &gSumET_Rms);  // disabled: AOD FEX dropped (GEP-only inputs)
 
     metTruthTree->Branch("metTruthNonIntX",     &metTruthNonIntX);
     metTruthTree->Branch("metTruthNonIntY",     &metTruthNonIntY);
@@ -1825,6 +2033,10 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
     gFexMETJwoJSimTree->Branch("gMET",    &gFexMETJwoJSim);
     gFexMETJwoJSimTree->Branch("gMETPhi", &gFexMETPhiJwoJSim);
     gFexMETJwoJSimTree->Branch("gSumET",  &gFexSumETJwoJSim);
+    gFexMETJwoJSimTree->Branch("gMHX",    &gFexMHXJwoJSim);
+    gFexMETJwoJSimTree->Branch("gMHY",    &gFexMHYJwoJSim);
+    gFexMETJwoJSimTree->Branch("gMSX",    &gFexMSXJwoJSim);
+    gFexMETJwoJSimTree->Branch("gMSY",    &gFexMSYJwoJSim);
 
     // gFexMETNoiseCutSimTree branches
     gFexMETNoiseCutSimTree->Branch("gMET",    &gFexMETNoiseCutSim);
@@ -1842,8 +2054,7 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
     int higgsPassEventCounter = 0;
     namespace fs = std::filesystem;
     // Collect input file names
-    std::vector<std::string> fileNames;     // DAOD_JETM42*.root
-    std::vector<std::string> gepFileNames;  // GEP*.root
+    std::vector<std::string> gepFileNames;  // GEP ntuples (local paths or root:// URLs)
 
     auto has_prefix = [](const std::string& s, const std::string& p) {
         return s.rfind(p, 0) == 0; // starts with
@@ -1853,87 +2064,57 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
             s.compare(s.size() - suf.size(), suf.size(), suf) == 0; // ends with
     };
 
-    if (!specificDaodFile.empty()) {
-        // Condor single-file mode: use the provided DAOD file directly
-        fileNames.push_back(specificDaodFile);
-        std::cout << "Single-file mode: DAOD = " << specificDaodFile << "\n";
-    } else {
-        // Directory scan mode: collect DAOD_JETM42*.root files
-        for (const auto& entry : fs::directory_iterator(fileDir)) {
-            if (!entry.is_regular_file()) continue;
-            const std::string fn = entry.path().filename().string();
-            if (has_prefix(fn, "DAOD_JETM42") && has_suffix(fn, ".root")) {
-                std::cout << "found DAOD file: " << entry.path().string() << "\n";
-                fileNames.push_back(entry.path().string());
-            }
-        }
-    }
+    // GEP-only inputs: the DAOD argument is kept in the signature for old job scripts but ignored
+    if (!specificDaodFile.empty())
+        std::cout << "NOTE: DAOD file argument ignored (GEP-only inputs): " << specificDaodFile << "\n";
 
     if (!specificGepFile.empty()) {
-        // Condor single-file mode: use the provided GEP file directly
-        gepFileNames.push_back(specificGepFile);
+        // Condor mode: one GEP file (may be a root:// URL), or a .txt list of files written to one output
+        if (has_suffix(specificGepFile, ".txt")) {
+            std::ifstream gepList(specificGepFile);
+            for (std::string line; std::getline(gepList, line);)
+                if (!line.empty()) gepFileNames.push_back(line);
+        } else {
+            gepFileNames.push_back(specificGepFile);
+        }
         std::cout << "Single-file mode: GEP  = " << specificGepFile << "\n";
-    } else if (specificDaodFile.empty()) {
-        // Directory scan mode: collect GEP*.root files (co-located with DAOD files)
+    } else {
+        // Directory scan mode: collect GEP ntuples (GEP*.root or grid *outputGEPNtuple*.root)
         for (const auto& entry : fs::directory_iterator(fileDir)) {
             if (!entry.is_regular_file()) continue;
             const std::string fn = entry.path().filename().string();
-            if (has_prefix(fn, "GEP") && has_suffix(fn, ".root")) {
+            if ((has_prefix(fn, "GEP") || fn.find("outputGEPNtuple") != std::string::npos) && has_suffix(fn, ".root")) {
                 std::cout << "found TrigGepPerf file name: " << entry.path().string() << "\n";
                 gepFileNames.push_back(entry.path().string());
             }
         }
     }
 
-    if (fileNames.empty()) {
-        std::cout << "No ROOT files found in directory." << endl;
+    if (gepFileNames.empty()) {
+        std::cout << "No GEP ntuple files found." << endl;
+        if (!specificGepFile.empty()) gSystem->Exit(1);
         return;
     }
 
-    std::cout << "Found " << fileNames.size() << " DAOD file(s), " << gepFileNames.size() << " GEP file(s)." << endl;
+    std::cout << "Found " << gepFileNames.size() << " GEP file(s)." << endl;
 
     // Main processing loop
-    int fileIt = 0;
-    for (const auto& fileName : fileNames) {
-        fileIt++; 
-        //if (fileIt > 9) break; 
-        std::cout << "Processing file: " << fileName << endl;
-
-        TFile* f = TFile::Open(fileName.c_str());
-        if (!f || f->IsZombie()) {
-            cerr << "Could not open " << fileName << endl;
-            continue;
-        }
-
-        // Open the DAOD file
-        xAOD::TEvent event(xAOD::TEvent::kClassAccess);
-        if (!event.readFrom(f).isSuccess()) {
-            cerr << "Cannot read xAOD from file." << endl;
-            continue;
-        }
-
-        // --- Open GEP ROOT (non-xAOD); required to have a matching GEP file ---
-        if (fileIt - 1 >= (int)gepFileNames.size()) {
-            std::cerr << "Error: no matching GEP file for DAOD file: " << fileName << "\n";
-            std::cerr << "  " << gepFileNames.size() << " GEP file(s) provided for " << fileNames.size() << " DAOD file(s).\n";
-            f->Close(); delete f;
-            continue;
-        }
-        TFile* gf = TFile::Open(gepFileNames[fileIt - 1].c_str());
+    for (const auto& gepFileName : gepFileNames) {
+        TFile* gf = TFile::Open(gepFileName.c_str());
         if (!gf || gf->IsZombie()) {
-            std::cerr << "Could not open GEP file: " << gepFileNames[fileIt - 1] << "\n";
+            std::cerr << "Could not open GEP file: " << gepFileName << "\n";
+            if (!specificGepFile.empty()) gSystem->Exit(1);  // Condor mode: fail the job, not drop its events
             if (gf) { gf->Close(); delete gf; }
-            f->Close(); delete f;
             continue;
         }
-        std::cout << "Processing GEP file: " << gepFileNames[fileIt - 1] << "\n";
+        std::cout << "Processing GEP file: " << gepFileName << "\n";
 
         TTree* gt = nullptr;
         gf->GetObject("ntuple", gt);
         if (!gt) {
             std::cerr << "GEP file has no TTree named 'ntuple'\n";
+            if (!specificGepFile.empty()) gSystem->Exit(1);
             gf->Close(); delete gf;
-            f->Close(); delete f;
             continue;
         }
 
@@ -2108,6 +2289,13 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
             gt->SetBranchStatus("L1_jFexEmulatedTowers_et",  1);
             gt->SetBranchStatus("L1_jFexEmulatedTowers_eta", 1);
             gt->SetBranchStatus("L1_jFexEmulatedTowers_phi", 1);
+        }
+        // Resim gFEX JwoJ hard / soft components (present only in newer GEP ntuples)
+        if (gt->GetBranch("gFex_JwoJ_mhtX")) {
+            gt->SetBranchStatus("gFex_JwoJ_mhtX", 1);
+            gt->SetBranchStatus("gFex_JwoJ_mhtY", 1);
+            gt->SetBranchStatus("gFex_JwoJ_mstX", 1);
+            gt->SetBranchStatus("gFex_JwoJ_mstY", 1);
         }
 
         // Local pointers for new GEP branches
@@ -2455,6 +2643,18 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
             gt->SetBranchAddress("L1_jFexEmulatedTowers_phi", &gepIn_jFexEmulatedTowersPhi);
         }
 
+        // Resim gFEX JwoJ components [MeV, -999 = no TOB]; left at -999 when the GEP ntuple lacks them
+        float gepIn_gFexJwoJMhtX = -999.0f, gepIn_gFexJwoJMhtY = -999.0f;
+        float gepIn_gFexJwoJMstX = -999.0f, gepIn_gFexJwoJMstY = -999.0f;
+        if (gt->GetBranch("gFex_JwoJ_mhtX")) {
+            gt->SetBranchAddress("gFex_JwoJ_mhtX", &gepIn_gFexJwoJMhtX);
+            gt->SetBranchAddress("gFex_JwoJ_mhtY", &gepIn_gFexJwoJMhtY);
+            gt->SetBranchAddress("gFex_JwoJ_mstX", &gepIn_gFexJwoJMstX);
+            gt->SetBranchAddress("gFex_JwoJ_mstY", &gepIn_gFexJwoJMstY);
+        } else {
+            std::cerr << "WARNING: GEP file has no gFex_JwoJ_mht/mst branches; gFexMETJwoJSimTree gMHX/gMHY/gMSX/gMSY are -999\n";
+        }
+
         // Resimulated gFEX SRJ — guard against older GEP ntuples that lack this branch.
         // When absent, the gFexSRJSim* pointers stay null and the Sim SRJ trees are written empty.
         if(gt->GetBranch("L1_gFexSRJetRoISim_et")){
@@ -2469,30 +2669,107 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
                           << cells->tree->GetName() << " is empty for its events\n";
         }
 
-        std::cout << "  Number of events: " << event.getEntries() << endl;
+        // --- Inputs that used to come from the JETM42 DAOD, now from the GEP ntuple ---
+        GepJetCollection gepAntiKt4TruthDressedWZJets("AntiKt4TruthDressedWZJets");
+        GepJetCollection gepInTimeAntiKt4TruthJets("InTimeAntiKt4TruthJets");
+        GepJetCollection gepOutOfTimeAntiKt4TruthJets("OutOfTimeAntiKt4TruthJets");
+        GepJetCollection gepAntiKt4TruthJets("AntiKt4TruthJets");
+        GepJetCollection gepAntiKt10TruthJets("AntiKt10TruthJets");
+        GepJetCollection gepAntiKt10TruthSoftDropJets("AntiKt10TruthSoftDropBeta100Zcut10Jets");
+        GepJetCollection gepAntiKt10UFOCSSKJets("AntiKt10UFOCSSKJets");
+        GepJetCollection gepAntiKt10UFOCSSKSoftDropJets("AntiKt10UFOCSSKSoftDropBeta100Zcut10Jets");
+        GepJetCollection gepHltAntiKt4EMTopoJets("HLT_AntiKt4EMTopoJets_subjesIS");  // not written by GepOutputReader yet
+        for (GepJetCollection* c : {&gepAntiKt4TruthDressedWZJets, &gepInTimeAntiKt4TruthJets, &gepOutOfTimeAntiKt4TruthJets,
+                                    &gepAntiKt4TruthJets, &gepAntiKt10TruthJets, &gepAntiKt10TruthSoftDropJets,
+                                    &gepAntiKt10UFOCSSKJets, &gepAntiKt10UFOCSSKSoftDropJets, &gepHltAntiKt4EMTopoJets}) {
+            if (!c->attach(gt))
+                std::cerr << "WARNING: GEP file has no " << c->key << "_{pt,eta,phi,m} branches; its trees are empty for these events\n";
+        }
+        // HLT PFlow jets: small-R from the first key present, null when neither is
+        GepJetCollection gepHltSmallRJetsMain(hlt_small_r_jet_key_), gepHltSmallRJetsFallback(hlt_small_r_jet_fallback_key_);
+        GepJetCollection* gepHltSmallRJets = gepHltSmallRJetsMain.attach(gt) ? &gepHltSmallRJetsMain
+                                           : (gepHltSmallRJetsFallback.attach(gt) ? &gepHltSmallRJetsFallback : nullptr);
+        GepJetCollection gepHltLargeRSDJets(hlt_large_r_sd_jet_key_);
+        if (!gepHltLargeRSDJets.attach(gt))
+            std::cerr << "WARNING: GEP file has no " << hlt_large_r_sd_jet_key_ << "_{pt,eta,phi,m} branches; HLT large-R trees are empty\n";
+        std::cout << "  HLT small-R jets: " << (gepHltSmallRJets ? gepHltSmallRJets->key : std::string("none (trees empty)")) << "\n";
 
-        // The dimuon system is only meaningful for Z->mumu, so TruthMuons is retrieved for that
-        // sample alone. Asking for it everywhere is a liability: the retrieve failure path skips
-        // the event, so a wrong or absent container name silently empties the ntuple.
+        // Event weight and pileup
+        float gepIn_weight = 1.0f, gepIn_averageMu = -1.0f, gepIn_actualMu = -1.0f;
+        if (!attachGepBranch(gt, "weight", &gepIn_weight))
+            std::cerr << "WARNING: GEP file has no weight branch; mcEventWeight = 1\n";
+        if (!attachGepBranch(gt, "averageInteractionsPerCrossing", &gepIn_averageMu))
+            std::cerr << "WARNING: GEP file has no averageInteractionsPerCrossing branch\n";
+        const bool hasActualMu = attachGepBranch(gt, "actualInteractionsPerCrossing", &gepIn_actualMu);
+
+        // Truth MET: MeV in GEP ntuples without the _met branch (v42/v43), GeV in newer ones
+        const std::array<std::string, 4> metTruthTerms = {"NonInt", "Int", "IntOut", "IntMuons"};
+        std::array<float, 4> gepIn_metTruthMpx{}, gepIn_metTruthMpy{}, gepIn_metTruthSumet{};
+        std::array<bool, 4> hasMetTruthTerm{};
+        const bool metTruthInGeV = (gt->GetBranch("MET_Truth_NonInt_met") != nullptr);
+        for (size_t t = 0; t < 4; ++t) {
+            const std::string b = "MET_Truth_" + metTruthTerms[t];
+            hasMetTruthTerm[t] = attachGepBranch(gt, b + "_mpx", &gepIn_metTruthMpx[t])
+                              && attachGepBranch(gt, b + "_mpy", &gepIn_metTruthMpy[t])
+                              && attachGepBranch(gt, b + "_sumet", &gepIn_metTruthSumet[t]);
+            if (!hasMetTruthTerm[t])
+                std::cerr << "WARNING: GEP file has no " << b << "_{mpx,mpy,sumet}; metTruthTree term stays 0\n";
+        }
+
+        // Truth Higgs and their b / photon daughters (GEP -higgs); HiggsIdx only in newer GEP ntuples
+        std::vector<float> *gepIn_truthHiggsPt = nullptr, *gepIn_truthHiggsEta = nullptr, *gepIn_truthHiggsPhi = nullptr, *gepIn_truthHiggsE = nullptr;
+        std::vector<float> *gepIn_truthbPt = nullptr, *gepIn_truthbEta = nullptr, *gepIn_truthbPhi = nullptr, *gepIn_truthbM = nullptr;
+        std::vector<float> *gepIn_truthHiggsPhotonPt = nullptr, *gepIn_truthHiggsPhotonEta = nullptr, *gepIn_truthHiggsPhotonPhi = nullptr;
+        std::vector<int>   *gepIn_truthbHiggsIdx = nullptr, *gepIn_truthHiggsPhotonHiggsIdx = nullptr;
+        const bool hasHiggsTruth = attachGepBranch(gt, "truth_Higgs_Pt", &gepIn_truthHiggsPt)
+                                && attachGepBranch(gt, "truth_Higgs_Eta", &gepIn_truthHiggsEta)
+                                && attachGepBranch(gt, "truth_Higgs_Phi", &gepIn_truthHiggsPhi)
+                                && attachGepBranch(gt, "truth_Higgs_E", &gepIn_truthHiggsE)
+                                && attachGepBranch(gt, "truth_bquark_from_Higgs_pt", &gepIn_truthbPt)
+                                && attachGepBranch(gt, "truth_bquark_from_Higgs_eta", &gepIn_truthbEta)
+                                && attachGepBranch(gt, "truth_bquark_from_Higgs_phi", &gepIn_truthbPhi)
+                                && attachGepBranch(gt, "truth_bquark_from_Higgs_m", &gepIn_truthbM);
+        const bool hasHiggsPhotons = hasHiggsTruth
+                                  && attachGepBranch(gt, "truth_photon_from_Higgs_pt", &gepIn_truthHiggsPhotonPt)
+                                  && attachGepBranch(gt, "truth_photon_from_Higgs_eta", &gepIn_truthHiggsPhotonEta)
+                                  && attachGepBranch(gt, "truth_photon_from_Higgs_phi", &gepIn_truthHiggsPhotonPhi);
+        const bool hasHiggsIdx = hasHiggsTruth
+                              && attachGepBranch(gt, "truth_bquark_from_Higgs_HiggsIdx", &gepIn_truthbHiggsIdx)
+                              && (!hasHiggsPhotons || attachGepBranch(gt, "truth_photon_from_Higgs_HiggsIdx", &gepIn_truthHiggsPhotonHiggsIdx));
+        if (signalBool && !hasHiggsTruth)
+            std::cout << "  GEP file has no truth_Higgs_* branches (sample not run with -higgs): truthHiggs/truthb trees empty\n";
+        if (hasHiggsTruth && !hasHiggsIdx)
+            std::cout << "  GEP file has no truth_*_from_Higgs_HiggsIdx: higgsIndex empty, no truth Higgs invMass\n";
+
+        std::cout << "  Number of events: " << gt->GetEntries() << endl;
+
+        // The dimuon system is only meaningful for Z->mumu; built from the GEP truth muons (truth_mu_*,
+        // written with --truthParticles muons), so it stays at its defaults when they are absent.
         const bool isZmumuSample = (signalBool && signalString == "Zmumu");
-        if (!isZmumuSample)
-            std::cout << "  TruthMuons not requested (dimuon branches stay at their defaults)\n";
-
-        // PU0 samples have no InTime/OutOfTime pileup truth jets; requesting them skipped every event.
-        // Not requested at PU0, so their trees fill with empty vectors.
-        const bool hasPileupTruthJets = (pileup != 0);
-        if (!hasPileupTruthJets)
-            std::cout << "  PU0: InTime/OutOfTime AntiKt4 truth jets not requested (trees stay empty)\n";
+        // GepOutputReader writes truth_mu_*; t_mu_* is the earlier guess, kept as a fallback
+        const std::string truthMuPrefix = gt->GetBranch("truth_mu_pt") ? "truth_mu_" : "t_mu_";
+        std::vector<float> *gepIn_truthMuPt = nullptr, *gepIn_truthMuEta = nullptr, *gepIn_truthMuPhi = nullptr, *gepIn_truthMuE = nullptr;
+        std::vector<int> *gepIn_truthMuOrigin = nullptr;
+        const bool hasTruthMuons = isZmumuSample
+                                && attachGepBranch(gt, truthMuPrefix + "pt", &gepIn_truthMuPt)
+                                && attachGepBranch(gt, truthMuPrefix + "eta", &gepIn_truthMuEta)
+                                && attachGepBranch(gt, truthMuPrefix + "phi", &gepIn_truthMuPhi)
+                                && attachGepBranch(gt, truthMuPrefix + "e", &gepIn_truthMuE);
+        const bool useTruthMuOrigin = hasTruthMuons && dimuon_z_origin_only_
+                                   && attachGepBranch(gt, truthMuPrefix + "orig", &gepIn_truthMuOrigin);
+        if (isZmumuSample && !hasTruthMuons)
+            std::cout << "  Zmumu: GEP file has no truth_mu_* truth muons (needs --truthParticles muons); dimuon branches stay at their defaults\n";
+        if (hasTruthMuons)
+            std::cout << "  Zmumu: dimuon from " << truthMuPrefix << "* " << (useTruthMuOrigin ? "with origin ZBoson" : "(all truth muons)") << "\n";
 
         unsigned int passedEventsCounter = 0;
-        Long64_t nEventsToProcess = event.getEntries();
-        if (trigGepPerfValidation) nEventsToProcess = std::min(nEventsToProcess, (Long64_t)gt->GetEntries()); // GEP file has only the events the Athena job produced
-        for (Long64_t iEvt = 0; iEvt < nEventsToProcess; ++iEvt) { // NOTE assume that # of events for GEP and DAOD files is the same, else will get a seg fault.
+        Long64_t nEventsToProcess = gt->GetEntries();
+        for (Long64_t iEvt = 0; iEvt < nEventsToProcess; ++iEvt) {
             //std::cout << "iEvt: " << iEvt << "\n";
-            // Retrieve truth and in time pileup jets first to apply hard-scatter-softer-than-PU (HSTP) filter (described here: https://twiki.cern.ch/twiki/bin/viewauth/AtlasProtected/JetEtMissMCSamples#Dijet_normalization_procedure_HS)
-            // Also require that truth jet collection is not empty
-            event.getEntry(iEvt);               // DAOD event iEvt
-            gt->GetEntry(iEvt);                 // GEP event iEvt
+            if (gt->GetEntry(iEvt) < 0) {  // read error: the branches would keep the previous event
+                std::cerr << "FATAL: could not read entry " << iEvt << " of " << gepFileName << "\n";
+                gSystem->Exit(1);
+            }
 
             // Set HSTP pass flag from GEPOutputReader value (signal always passes)
             passHSTP = signalBool ? true : filterHSTP;
@@ -2500,230 +2777,51 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
             gepEventNumberOut = gepEventNumberIn;
             gepRunNumberOut = gepRunNumberIn;
 
-            const xAOD::JetContainer* AntiKt4TruthDressedWZJets = nullptr;
-            if (!event.retrieve(AntiKt4TruthDressedWZJets, "AntiKt4TruthDressedWZJets").isSuccess()) {
-                std::cout << "Failed to retrieve reco Antik4 Truth Dressed WZ jets" << endl;
-                continue;
-            }
-
-            const xAOD::JetContainer* InTimeAntiKt4TruthJets = nullptr;
-            if (hasPileupTruthJets && !event.retrieve(InTimeAntiKt4TruthJets, "InTimeAntiKt4TruthJets").isSuccess()) {
-                std::cout << "Failed to retrieve in time PU Truth jets" << endl;
-                continue;
-            }
-
-            const xAOD::JetContainer* OutOfTimeAntiKt4TruthJets = nullptr;
-            if (hasPileupTruthJets && !event.retrieve(OutOfTimeAntiKt4TruthJets, "OutOfTimeAntiKt4TruthJets").isSuccess()) {
-                std::cout << "Failed to retrieve out of time PU Truth jets" << endl;
-                continue;
-            }
+            // Jet collections with the old DAOD container names, so the filling code below is unchanged.
+            // Null-checked ones (InTime/OutOfTime, AntiKt4TruthJets) are null when absent, the rest empty.
+            const std::vector<GepJet>* AntiKt4TruthDressedWZJets = gepAntiKt4TruthDressedWZJets.getOrEmpty();
+            const std::vector<GepJet>* InTimeAntiKt4TruthJets    = gepInTimeAntiKt4TruthJets.get();
+            const std::vector<GepJet>* OutOfTimeAntiKt4TruthJets = gepOutOfTimeAntiKt4TruthJets.get();
 
             passedEventsCounter++;
-            
-            
 
             if(iEvt % 100 == 0) std::cout << "iEvt: " << iEvt << "\n";
-            
-            // -- retrieve collections from DAOD ---
-            const xAOD::EventInfo_v1* EventInfo = nullptr;
-            if (!event.retrieve(EventInfo, "EventInfo").isSuccess()) {
-                cerr << "Cannot access EventInfo" << endl;
-                continue;
-            }
-            
-            const xAOD::TruthParticleContainer* TruthBosonsWithDecayParticles = nullptr;
-            if (!event.retrieve(TruthBosonsWithDecayParticles, "TruthBosonsWithDecayParticles").isSuccess()) {
-                cerr << "Cannot access TruthBosonsWithDecayParticles" << endl;
-                continue;
-            }
 
-            const xAOD::TruthParticleContainer* TruthTop = nullptr;
-            if (!event.retrieve(TruthTop, "TruthTop").isSuccess()) {
-                cerr << "Cannot access TruthTop" << endl;
-                continue;
-            }
-
-            // Z->mumu reference: truth muons (same TruthParticle_v1 type as above). The
-            // container in the JETM42 DAODs is TruthMuons — MuonTruthParticles does not exist
-            // there, so retrieving it failed on every event.
-            // Zmumu only — see isZmumuSample above. Left null for every other sample, which
-            // leaves the dimuon branches at their defaults rather than skipping the event.
-            const xAOD::TruthParticleContainer* TruthMuons = nullptr;
-            if (isZmumuSample && !event.retrieve(TruthMuons, "TruthMuons").isSuccess()) {
-                cerr << "Cannot access TruthMuons" << endl;
-                continue;
-            }
-
-            // Reconstructed primary vertices (pileup handle for MET resolution binning)
-            const xAOD::VertexContainer* PrimaryVertices = nullptr;
-            if (!event.retrieve(PrimaryVertices, "PrimaryVertices").isSuccess()) {
-                cerr << "Cannot access PrimaryVertices" << endl;
-                continue;
-            }
-
-            // --- Build the dimuon system from the two leading stable truth muons ---
-            // Defaults are set for every sample so the branches are always well defined; the
-            // system itself is only built when the container was retrieved (Zmumu).
-
+            // --- Build the dimuon system from the two leading stable truth muons (Zmumu), Z-origin only if available ---
             dimuonPt = -1.0; dimuonPhi = -999.0; dimuonMass = -1.0; nTruthMuons = 0;
-            if (TruthMuons) {
-                const xAOD::TruthParticle_v1* leadMu = nullptr;
-                const xAOD::TruthParticle_v1* subMu  = nullptr;
-                for (const auto& mu : *TruthMuons) {
-                    if (std::abs(mu->pdgId()) != 13 || mu->status() != 1) continue;
+            if (hasTruthMuons) {
+                int lead = -1, sub = -1;
+                for (size_t i = 0; i < gepIn_truthMuPt->size(); ++i) {
                     ++nTruthMuons;
-                    if (!leadMu || mu->pt() > leadMu->pt())      { subMu = leadMu; leadMu = mu; }
-                    else if (!subMu || mu->pt() > subMu->pt())   { subMu = mu; }
+                    if (useTruthMuOrigin && (*gepIn_truthMuOrigin)[i] != truth_origin_zboson_) continue;
+                    const float pt = (*gepIn_truthMuPt)[i];
+                    if (lead < 0 || pt > (*gepIn_truthMuPt)[lead])     { sub = lead; lead = static_cast<int>(i); }
+                    else if (sub < 0 || pt > (*gepIn_truthMuPt)[sub])  { sub = static_cast<int>(i); }
                 }
-                if (leadMu && subMu) {
-                    double px = leadMu->px() + subMu->px();
-                    double py = leadMu->py() + subMu->py();
-                    double pz = leadMu->pz() + subMu->pz();
-                    double e  = leadMu->e()  + subMu->e();
-                    dimuonPt   = std::sqrt(px*px + py*py) / 1000.0;        // GeV
-                    dimuonPhi  = std::atan2(py, px);
-                    double m2  = e*e - (px*px + py*py + pz*pz);
-                    dimuonMass = (m2 > 0.0 ? std::sqrt(m2) : 0.0) / 1000.0; // GeV
+                if (lead >= 0 && sub >= 0) {
+                    TLorentzVector mu1, mu2;
+                    mu1.SetPtEtaPhiE((*gepIn_truthMuPt)[lead], (*gepIn_truthMuEta)[lead], (*gepIn_truthMuPhi)[lead], (*gepIn_truthMuE)[lead]);
+                    mu2.SetPtEtaPhiE((*gepIn_truthMuPt)[sub],  (*gepIn_truthMuEta)[sub],  (*gepIn_truthMuPhi)[sub],  (*gepIn_truthMuE)[sub]);
+                    const TLorentzVector z = mu1 + mu2;
+                    dimuonPt   = z.Pt() / 1000.0;                                  // GeV
+                    dimuonPhi  = z.Phi();
+                    dimuonMass = (z.M2() > 0.0 ? z.M() : 0.0) / 1000.0;           // GeV
                 }
             }
 
-            // --- Count reconstructed primary vertices (>= 2 associated tracks) ---
-            nPrimaryVertices = 0;
-            for (const auto& vtx : *PrimaryVertices) {
-                if (vtx->nTrackParticles() >= 2) ++nPrimaryVertices;
-            }
+            // Not in the GEP ntuple (dropped with the migration)
+            nPrimaryVertices = -1;
 
-            const xAOD::TruthParticleContainer* TruthHFWithDecayParticles = nullptr;
-            if (!event.retrieve(TruthHFWithDecayParticles, "TruthHFWithDecayParticles").isSuccess()) {
-                cerr << "Cannot access TruthHFWithDecayParticles" << endl;
-                continue;
-            }
+            const std::vector<GepJet>* HLT_AntiKt4EMTopoJets_subjesIS = gepHltAntiKt4EMTopoJets.getOrEmpty();
+            const std::vector<GepJet>* AntiKt10UFOCSSKJets = gepAntiKt10UFOCSSKJets.getOrEmpty();
+            const std::vector<GepJet>* AntiKt10UFOCSSKSoftDropBeta100Zcut10Jets = gepAntiKt10UFOCSSKSoftDropJets.getOrEmpty();
+            const std::vector<GepJet>* AntiKt10TruthJets = gepAntiKt10TruthJets.getOrEmpty();
+            const std::vector<GepJet>* AntiKt10TruthSoftDropBeta100Zcut10Jets = gepAntiKt10TruthSoftDropJets.getOrEmpty();
 
-            const xAOD::JetContainer* HLT_AntiKt4EMTopoJets_subjesIS = nullptr;
-            if (!event.retrieve(HLT_AntiKt4EMTopoJets_subjesIS, "HLT_AntiKt4EMTopoJets_subjesIS").isSuccess()) {
-                cerr << "Failed to retrieve HLT jets" << endl;
-                continue;
-            }
-
-            const xAOD::gFexJetRoIContainer* L1_gFexSRJetRoI = nullptr;
-            if (!event.retrieve(L1_gFexSRJetRoI, "L1_gFexSRJetRoI").isSuccess()) {
-                std::cerr << "Failed to retrieve gFex SR jets" << std::endl;
-                continue;
-            }
-
-            const xAOD::gFexJetRoIContainer* L1_gFexLRJetRoI = nullptr;
-            if (!event.retrieve(L1_gFexLRJetRoI, "L1_gFexLRJetRoI").isSuccess()) {
-                cerr << "Failed to retrieve gFex LR jets" << endl;
-                continue;
-            }
-
-            const DataVector<xAOD::jFexSRJetRoI_v1>* L1_jFexSRJetRoI = nullptr;
-            if (!event.retrieve(L1_jFexSRJetRoI, "L1_jFexSRJetRoI").isSuccess()) {
-                std::cerr << "Failed to retrieve jFex SR jets" << std::endl;
-                continue;
-            }
-
-            const DataVector<xAOD::jFexLRJetRoI_v1>* L1_jFexLRJetRoI = nullptr;
-            if (!event.retrieve(L1_jFexLRJetRoI, "L1_jFexLRJetRoI").isSuccess()) {
-                std::cerr << "Failed to retrieve jFex SR jets" << std::endl;
-                continue;
-            }
-
-            /*
-            const xAOD::gFexJetRoIContainer* L1_gFexRhoRoI = nullptr;
-            if (!event.retrieve(L1_gFexRhoRoI, "L1_gFexRhoRoI").isSuccess()) {
-                std::cerr << "Failed to retrieve gFex energy density" << std::endl;
-                continue;
-            }*/
-
-            // gFEX MET containers
-            const DataVector<xAOD::gFexGlobalRoI_v1>* L1_gMHTComponentsJwoj = nullptr;
-            if (!event.retrieve(L1_gMHTComponentsJwoj, "L1_gMHTComponentsJwoj").isSuccess()) {
-                std::cerr << "Failed to retrieve gFEX MET hard term" << std::endl;
-            }
-            const DataVector<xAOD::gFexGlobalRoI_v1>* L1_gMSTComponentsJwoj = nullptr;
-            if (!event.retrieve(L1_gMSTComponentsJwoj, "L1_gMSTComponentsJwoj").isSuccess()) {
-                std::cerr << "Failed to retrieve gFEX MET soft term" << std::endl;
-            }
-            const DataVector<xAOD::gFexGlobalRoI_v1>* L1_gMETComponentsJwoj = nullptr;
-            if (!event.retrieve(L1_gMETComponentsJwoj, "L1_gMETComponentsJwoj").isSuccess()) {
-                std::cerr << "Failed to retrieve gFEX total MET" << std::endl;
-            }
-            const DataVector<xAOD::gFexGlobalRoI_v1>* L1_gScalarEJwoj = nullptr;
-            if (!event.retrieve(L1_gScalarEJwoj, "L1_gScalarEJwoj").isSuccess()) {
-                std::cerr << "Failed to retrieve gFEX scalar MET/SumET" << std::endl;
-            }
-
-            const DataVector<xAOD::gFexGlobalRoI_v1>* L1_gMETComponentsNoiseCut = nullptr;
-            if (!event.retrieve(L1_gMETComponentsNoiseCut, "L1_gMETComponentsNoiseCut").isSuccess()) {
-                std::cerr << "Failed to retrieve gFEX scalar MET/SumET" << std::endl;
-            }
-
-            const DataVector<xAOD::gFexGlobalRoI_v1>* L1_gScalarENoiseCut = nullptr;
-            if (!event.retrieve(L1_gScalarENoiseCut, "L1_gScalarENoiseCut").isSuccess()) {
-                std::cerr << "Failed to retrieve gFEX scalar MET/SumET" << std::endl;
-            }
-
-            const DataVector<xAOD::gFexGlobalRoI_v1>* L1_gMETComponentsRms = nullptr;
-            if (!event.retrieve(L1_gMETComponentsRms, "L1_gMETComponentsRms").isSuccess()) {
-                std::cerr << "Failed to retrieve gFEX scalar MET/SumET" << std::endl;
-            }
-
-            const DataVector<xAOD::gFexGlobalRoI_v1>* L1_gScalarERms = nullptr;
-            if (!event.retrieve(L1_gScalarERms, "L1_gScalarERms").isSuccess()) {
-                std::cerr << "Failed to retrieve gFEX scalar MET/SumET" << std::endl;
-            }
-
-            // Reference MET containers
-            const xAOD::MissingETContainer_v1* MET_Truth = nullptr;
-            if (!event.retrieve(MET_Truth, "MET_Truth").isSuccess()) {
-                std::cerr << "Failed to retrieve MET_Truth" << std::endl;
-            }
-
-            // const xAOD::MissingETContainer_v1* MET_Core_AntiKt4EMTopo = nullptr;
-            // if (!event.retrieve(MET_Core_AntiKt4EMTopo, "MET_Core_AntiKt4EMTopo").isSuccess()) {
-            //     std::cerr << "Failed to retrieve MET_Core_AntiKt4EMTopo" << std::endl;
-            // }
-
-            // const xAOD::MissingETContainer_v1* MET_Core_AntiKt4EMPFlow = nullptr;
-            // if (!event.retrieve(MET_Core_AntiKt4EMPFlow, "MET_Core_AntiKt4EMPFlow").isSuccess()) {
-            //     std::cerr << "Failed to retrieve MET_Core_AntiKt4EMPFlow" << std::endl;
-            // }
-
-            const xAOD::JetContainer* AntiKt10UFOCSSKJets = nullptr;
-            if (!event.retrieve(AntiKt10UFOCSSKJets, "AntiKt10UFOCSSKJets").isSuccess()) {
-                cerr << "Failed to retrieve reco Antik10 UFOCSSK jets" << endl;
-                continue;
-            }
-
-            const xAOD::JetContainer* AntiKt10UFOCSSKSoftDropBeta100Zcut10Jets = nullptr;
-            if (!event.retrieve(AntiKt10UFOCSSKSoftDropBeta100Zcut10Jets, "AntiKt10UFOCSSKSoftDropBeta100Zcut10Jets").isSuccess()) {
-                cerr << "Failed to retrieve reco AntiKt10UFOCSSKSoftDropBeta100Zcut10Jets" << endl;
-                continue;
-            }
-
-            const xAOD::JetContainer* AntiKt10TruthJets = nullptr;
-            if (!event.retrieve(AntiKt10TruthJets, "AntiKt10TruthJets").isSuccess()) {
-                cerr << "Failed to retrieve reco AntiKt10TruthJets" << endl;
-                continue;
-            }
-
-            const xAOD::JetContainer* AntiKt10TruthSoftDropBeta100Zcut10Jets = nullptr;
-            if (!event.retrieve(AntiKt10TruthSoftDropBeta100Zcut10Jets, "AntiKt10TruthSoftDropBeta100Zcut10Jets").isSuccess()) {
-                cerr << "Failed to retrieve reco AntiKt10TruthSoftDropBeta100Zcut10Jets" << endl;
-                continue;
-            }
-
-            // Reference jets for the GEP jet calibration. A DAOD without the container leaves
-            // antiKt4TruthJetsTree empty for the event rather than skipping the event; contains()
-            // keeps a missing container from printing a retrieve error every event.
-            const xAOD::JetContainer* AntiKt4TruthJets = nullptr;
-            if (event.contains<xAOD::JetContainer>("AntiKt4TruthJets") &&
-                !event.retrieve(AntiKt4TruthJets, "AntiKt4TruthJets").isSuccess()) {
-                AntiKt4TruthJets = nullptr;
-            }
+            // Reference jets for the GEP jet calibration; null (tree left empty) when the GEP file lacks them
+            const std::vector<GepJet>* AntiKt4TruthJets = gepAntiKt4TruthJets.get();
             if (!AntiKt4TruthJets && nEventsWithoutAntiKt4TruthJets++ == 0) {
-                std::cout << "WARNING: no AntiKt4TruthJets in the DAOD, antiKt4TruthJetsTree left empty for such events (total printed at the end)\n";
+                std::cout << "WARNING: no AntiKt4TruthJets in the GEP ntuple, antiKt4TruthJetsTree left empty for such events (total printed at the end)\n";
             }
 
             // Retrieve the CaloTopoClusters422 container  // disabled: topo422 clusters no longer written out
@@ -3056,154 +3154,81 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
             sumOfWeightsForSample = sumOfEventWeightsForPU(jzSlice, pileup);
             
             if (signalBool) sampleJZSlice = -1; 
-            float mcEventWeight = EventInfo->mcEventWeight();
+            float mcEventWeight = gepIn_weight;
             //std::cout << "iEvt: " << iEvt << " and event weight: " << eventWeight << "\n";
             mcEventWeights.push_back(mcEventWeight);
 
-            // Pileup of this crossing (see the declarations above). Read from the same EventInfo
-            // object as the weight, so no extra retrieve is needed.
-            actualInteractionsPerCrossing  = EventInfo->actualInteractionsPerCrossing();
-            averageInteractionsPerCrossing = EventInfo->averageInteractionsPerCrossing();
+            // averageInteractionsPerCrossing is the per-lumiblock mu of the MC pileup profile; the
+            // per-crossing actualInteractionsPerCrossing exists in newer GEP ntuples only (-1 otherwise)
+            actualInteractionsPerCrossing  = hasActualMu ? gepIn_actualMu : -1.0f;
+            averageInteractionsPerCrossing = gepIn_averageMu;
 
             // Compute weight for histograms
-            double eventWeight = mcEventWeight * crossSectionsByJZSlice[jzSlice] * filterEffienciesByJZSlice[jzSlice] * reweightNormalizationForPU(pileup) / (sumOfEventWeightsForPU(jzSlice, pileup));
+            // Signal weights are never used, so a missing (0) sum of weights only has to stay finite there
+            const double sumOfWeightsForNorm = sumOfWeightsForSample > 0.0 ? sumOfWeightsForSample : 1.0;
+            double eventWeight = mcEventWeight * crossSectionForJZ(jzSlice) * filterEfficiencyForJZ(jzSlice) * reweightNormalizationForPU(pileup) / sumOfWeightsForNorm;
             eventWeights.push_back(eventWeight);
-            
-            //std::cout << "----------------- processing event --------------------------" << "\n";
-            //std::cout << "iEvt: " << iEvt << "\n";
-            for(const auto& el : *TruthTop){
-                //std::cout << "----------------- looping within TruthTop ------------------- " << "\n";
-                //std::cout << "particle pdg id : " << el->pdgId() << " , and status: " << el->status() << "\n";
-                //std::cout << "particle pT: " << el->pt() / 1000.0 << "\n";
-                //std::cout << "particle number of children: " << el->nChildren() << "\n";
-                for (unsigned int i = 0; i < el->nChildren(); ++i) {
-                    //std::cout << " particle child iterator i: " << i << "\n";
-                    //std::cout << "pdg of particle child: " << el->child(i)->pdgId() << "\n";
-                    //if(abs(el->child(i)->pdgId()) == 6) std::cout << "b pT: " << el->child(i)->pt() << "\n";
-                    //if(abs(el->child(i)->pdgId()) == 24) std::cout << "W pT: " << el->child(i)->pt() << "\n";
-                    
+
+            // --- Truth Higgs and decay products from the GEP ntuple (-higgs) ---
+            // GEP stores the Higgs that decays (parent of the b / photon), not the status-22 copy, and
+            // only H->bb / H->yy. Daughters (b's, then photons) are linked to their Higgs through
+            // truth_*_from_Higgs_HiggsIdx (newer GEP ntuples); without it higgsIndex stays empty and no
+            // invMass is written. As in the DAOD version, only the first two Higgs get daughters.
+            if (hasHiggsTruth) {
+                for (size_t h = 0; h < gepIn_truthHiggsPt->size(); ++h) {
+                    TLorentzVector hv;
+                    hv.SetPtEtaPhiE((*gepIn_truthHiggsPt)[h] / 1000.0, (*gepIn_truthHiggsEta)[h],
+                                    (*gepIn_truthHiggsPhi)[h], (*gepIn_truthHiggsE)[h] / 1000.0);
+                    truthHiggsEtValues.push_back(hv.E() / std::cosh(hv.Eta()));
+                    truthHiggsEtaValues.push_back(hv.Eta());
+                    truthHiggsPhiValues.push_back(hv.Phi());
+                    truthHiggspTValues.push_back(hv.Pt());
+                    truthHiggspxValues.push_back(hv.Px());
+                    truthHiggspyValues.push_back(hv.Py());
+                    truthHiggspzValues.push_back(hv.Pz());
+                    truthHiggsEnergyValues.push_back(hv.E());
+                    indexOfHiggsValues.push_back(static_cast<unsigned int>(h));
                 }
-                //if(el->pdgId() == 6) std::cout << "top quark within TruthHFWithDecayParticles " << "\n";
-                
-            }
-            /*for(const auto& el : *TruthHFWithDecayParticles){
-                std::cout << "----------------- looping within TruthHFWithDecayParticles ------------------- " << "\n";
-                std::cout << "particle pdg id : " << el->pdgId() << " , and status: " << el->status() << "\n";
-                std::cout << "particle pt: " << el->pt() / 1000.0 << "\n";
-                std::cout << "particle number of children: " << el->nChildren() << "\n";
-                for (unsigned int i = 0; i < el->nChildren(); ++i) {
-                    std::cout << " particle child iterator i: " << i << "\n";
-                    std::cout << "pdg of particle child: " << el->child(i)->pdgId() << "\n";
+
+                // Daughters as (4-vector, parent Higgs index or -1)
+                std::vector<std::pair<TLorentzVector, int>> daughters;
+                for (size_t i = 0; i < gepIn_truthbPt->size(); ++i) {
+                    TLorentzVector v;
+                    v.SetPtEtaPhiM((*gepIn_truthbPt)[i] / 1000.0, (*gepIn_truthbEta)[i], (*gepIn_truthbPhi)[i], (*gepIn_truthbM)[i] / 1000.0);
+                    daughters.emplace_back(v, hasHiggsIdx ? (*gepIn_truthbHiggsIdx)[i] : -1);
                 }
-                if(el->pdgId() == 6) std::cout << "top quark within TruthHFWithDecayParticles " << "\n";
-                
-            }*/
+                if (hasHiggsPhotons) {
+                    for (size_t i = 0; i < gepIn_truthHiggsPhotonPt->size(); ++i) {
+                        TLorentzVector v;
+                        v.SetPtEtaPhiM((*gepIn_truthHiggsPhotonPt)[i] / 1000.0, (*gepIn_truthHiggsPhotonEta)[i], (*gepIn_truthHiggsPhotonPhi)[i], 0.0);
+                        daughters.emplace_back(v, hasHiggsIdx ? (*gepIn_truthHiggsPhotonHiggsIdx)[i] : -1);
+                    }
+                }
 
-            // Initialize per-event counters
-            unsigned int higgs_counter = -1;
-            // --- Loop over TruthParticles (for Higgs and B's) ---
-            std::vector<std::vector<float > > allb_list;
-            for (const auto& el : *TruthBosonsWithDecayParticles) {
-                if (el->pdgId() == 25 && el->status() == 22) {
-                    higgs_counter++;
-
-                    float pt = el->pt() / 1000.0;
-                    float eta = el->eta();
-                    float phi = el->phi();
-                    float px = el->px() / 1000.0;
-                    float py = el->py() / 1000.0;
-                    float pz = el->pz() / 1000.0;
-                    float energy = el->e() / 1000.0;
-                    float et = energy / cosh(eta);
-
-                    // Fill truthHiggsTree variables
-                    truthHiggsEtValues.push_back(et);
-                    truthHiggsEtaValues.push_back(eta);
-                    truthHiggsPhiValues.push_back(phi);
-                    truthHiggspTValues.push_back(pt);
-                    truthHiggspxValues.push_back(px);
-                    truthHiggspyValues.push_back(py);
-                    truthHiggspzValues.push_back(pz);
-                    truthHiggsEnergyValues.push_back(energy);
-                    indexOfHiggsValues.push_back(higgs_counter);
-
-                    if (higgs_counter == 0) { // fill b's for both higgs, and store index of which higgs they correspond to.  
-                        std::vector<const xAOD::TruthParticle*> b1_list;
-                        find_non_higgs_daughters(el, b1_list);
-
-                        if (b1_list.size() == 2) {
-                            TLorentzVector b1, b2;
-                            b1.SetPxPyPzE(b1_list[0]->px() / 1000.0, b1_list[0]->py() / 1000.0,
-                                        b1_list[0]->pz() / 1000.0, b1_list[0]->e() / 1000.0);
-                            b2.SetPxPyPzE(b1_list[1]->px() / 1000.0, b1_list[1]->py() / 1000.0,
-                                        b1_list[1]->pz() / 1000.0, b1_list[1]->e() / 1000.0);
-                            double mH = (b1 + b2).M();  // invariant mass in GeV
-                            truthHiggsInvMassValues.push_back(mH);
-                        } // compute invariant mass
-
-                        for (const auto* b : b1_list) {
-                            if (!b) continue;
-
-                            float pt   = b->pt() / 1000.0;
-                            float eta  = b->eta();
-                            float phi  = b->phi();
-                            float px   = b->px() / 1000.0;
-                            float py   = b->py() / 1000.0;
-                            float pz   = b->pz() / 1000.0;
-                            float E    = b->e()  / 1000.0;
-                            float Et   = E / std::cosh(eta);
-
-                            higgsIndexValues.push_back(0);  // from 1st Higgs
-                            truthbquarksEtValues.push_back(Et);
-                            truthbquarksEtaValues.push_back(eta);
-                            truthbquarksPhiValues.push_back(phi);
-                            truthbquarkspTValues.push_back(pt);
-                            truthbquarkspxValues.push_back(px);
-                            truthbquarkspyValues.push_back(py);
-                            truthbquarkspzValues.push_back(pz);
-                            truthbquarksEnergyValues.push_back(E);
+                auto fillDaughter = [&](const TLorentzVector& v) {
+                    truthbquarksEtValues.push_back(v.E() / std::cosh(v.Eta()));
+                    truthbquarksEtaValues.push_back(v.Eta());
+                    truthbquarksPhiValues.push_back(v.Phi());
+                    truthbquarkspTValues.push_back(v.Pt());
+                    truthbquarkspxValues.push_back(v.Px());
+                    truthbquarkspyValues.push_back(v.Py());
+                    truthbquarkspzValues.push_back(v.Pz());
+                    truthbquarksEnergyValues.push_back(v.E());
+                };
+                if (hasHiggsIdx) {
+                    for (int h = 0; h < 2; ++h) {
+                        std::vector<const TLorentzVector*> ofH;
+                        for (const auto& d : daughters) if (d.second == h) ofH.push_back(&d.first);
+                        if (ofH.size() == 2) truthHiggsInvMassValues.push_back((*ofH[0] + *ofH[1]).M());
+                        for (const auto* v : ofH) {
+                            higgsIndexValues.push_back(static_cast<unsigned int>(h));
+                            fillDaughter(*v);
                         }
                     }
-
-                    if (higgs_counter == 1) {
-                        std::vector<const xAOD::TruthParticle*> b2_list;
-                        find_non_higgs_daughters(el, b2_list);
-
-                        if (b2_list.size() == 2) {
-                            TLorentzVector b1, b2;
-                            b1.SetPxPyPzE(b2_list[0]->px() / 1000.0, b2_list[0]->py() / 1000.0,
-                                        b2_list[0]->pz() / 1000.0, b2_list[0]->e() / 1000.0);
-                            b2.SetPxPyPzE(b2_list[1]->px() / 1000.0, b2_list[1]->py() / 1000.0,
-                                        b2_list[1]->pz() / 1000.0, b2_list[1]->e() / 1000.0);
-                            double mH = (b1 + b2).M();  // invariant mass in GeV
-                            truthHiggsInvMassValues.push_back(mH);
-                        }
-
-                        for (const auto* b : b2_list) {
-                            if (!b) continue;
-
-                            float pt   = b->pt() / 1000.0;
-                            float eta  = b->eta();
-                            float phi  = b->phi();
-                            float px   = b->px() / 1000.0;
-                            float py   = b->py() / 1000.0;
-                            float pz   = b->pz() / 1000.0;
-                            float E    = b->e()  / 1000.0;
-                            float Et   = E / std::cosh(eta);
-
-                            higgsIndexValues.push_back(1);  // from 2nd Higgs
-                            truthbquarksEtValues.push_back(Et);
-                            truthbquarksEtaValues.push_back(eta);
-                            truthbquarksPhiValues.push_back(phi);
-                            truthbquarkspTValues.push_back(pt);
-                            truthbquarkspxValues.push_back(px);
-                            truthbquarkspyValues.push_back(py);
-                            truthbquarkspzValues.push_back(pz);
-                            truthbquarksEnergyValues.push_back(E);
-                        } // loop through b2 list
-                    } // if 2nd higgs in event
-                } // if higgs truth particle of interest
-            } // loop through truth bosons with decay particles
+                } else {
+                    for (const auto& d : daughters) fillDaughter(d.first);
+                }
+            }
 
             // gFEX / jFEX emulated towers: pass GEP input through to the output ntuple.
             // Et stored in GeV (/1000) to match the other Et branches; eta/phi are
@@ -3618,239 +3643,7 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
             }
 
 
-            // Temporary vector for sorting by Et
-            std::vector<std::pair<size_t, double>> jFexSRJetEtWithIndex;
-
-            for (size_t i = 0; i < L1_jFexSRJetRoI->size(); ++i) {
-                const auto& jet = (*L1_jFexSRJetRoI)[i];
-                double et = jet->et() / 1000.0; // Already in GeV
-                jFexSRJetEtWithIndex.emplace_back(i, et);
-                //std::cout << "i : " << i << " and Et : " << et << "\n";
-            }
-
-            // Sort descending by Et
-            std::sort(jFexSRJetEtWithIndex.begin(), jFexSRJetEtWithIndex.end(),
-                    [](const std::pair<size_t, double>& a, const std::pair<size_t, double>& b) {
-                        return a.second > b.second;
-                    });
-
-            // Fill vectors in sorted order
-            unsigned int jfex_it = 0;
-            for (const auto& [index, et] : jFexSRJetEtWithIndex) {
-                //std::cout << "index: " << index << "\n";
-                //std::cout << "et : " << et << "\n";
-                const auto& jet = (*L1_jFexSRJetRoI)[index];
-
-                jFexSRJEtIndexValues.push_back(static_cast<unsigned int>(index));
-                jFexSRJEtValues.push_back(et);
-                jFexSRJEtaValues.push_back(jet->eta());
-                jFexSRJPhiValues.push_back(jet->phi());
-
-                if (et <= 0) continue; // FIXME
-
-                // Digitize each variable
-                int phi_bin = digitizeInputJetPhi(jet->phi());
-                int eta_bin = digitizeInputJetEta(jet->eta(), etaAltRange);
-                int et_bin  = digitize(et, et_bit_length_,
-                              static_cast<double>(et_min_), static_cast<double>(et_max_));
-                                        
-                // 2. Build binary string (for debug or text output)
-                std::stringstream binary_ss;
-                binary_ss << std::bitset<phi_bit_length_>(phi_bin) << "|"
-                        << std::bitset<eta_bit_length_>(eta_bin) << "|"
-                        << std::bitset<et_bit_length_>(et_bin);
-                std::string binary_word = binary_ss.str();
-
-                // 3. Pack into 27-bit word (stored as uint32_t)
-                uint32_t packed_word = (phi_bin << (eta_bit_length_ + et_bit_length_)) |
-                                    (eta_bin << et_bit_length_) |
-                                    (et_bin);
-
-                // 4. Write to output file
-                if (iEvt < maxDatEvents) {
-                    if (jfex_it == 0) {
-                        f_jfex << "Event : " << std::dec << iEvt << "\n";
-                    }
-                    f_jfex << "0x" << std::hex << std::setw(2) << std::setfill('0') << jfex_it
-                            << " " << binary_word
-                            << " 0x" << std::setw(8) << std::setfill('0') << packed_word << "\n";
-                    jfex_it++;
-                }
-
-            }
-
-            // Leading jet
-            if (!jFexSRJetEtWithIndex.empty()) {
-                const auto& leading = (*L1_jFexSRJetRoI)[jFexSRJetEtWithIndex[0].first];
-                jFexSRJLeadingEtValues.push_back(jFexSRJEtValues[0]);
-                jFexSRJLeadingEtaValues.push_back(leading->eta());
-                jFexSRJLeadingPhiValues.push_back(leading->phi());
-            }
-
-            // Subleading jet
-            if (jFexSRJetEtWithIndex.size() > 1) {
-                const auto& subleading = (*L1_jFexSRJetRoI)[jFexSRJetEtWithIndex[1].first];
-                jFexSRJSubleadingEtValues.push_back(jFexSRJEtValues[1]);
-                jFexSRJSubleadingEtaValues.push_back(subleading->eta());
-                jFexSRJSubleadingPhiValues.push_back(subleading->phi());
-            }
-
-            // Temporary vector for sorting by Et
-            std::vector<std::pair<size_t, double>> jFexLRJetEtWithIndex;
-
-            for (size_t i = 0; i < L1_jFexLRJetRoI->size(); ++i) {
-                const auto& jet = (*L1_jFexLRJetRoI)[i];
-                double et = jet->et() / 1000.0; // Already in GeV
-                jFexLRJetEtWithIndex.emplace_back(i, et);
-            }
-
-            // Sort descending by Et
-            std::sort(jFexLRJetEtWithIndex.begin(), jFexLRJetEtWithIndex.end(),
-                    [](const std::pair<size_t, double>& a, const std::pair<size_t, double>& b) {
-                        return a.second > b.second;
-                    });
-
-            // Fill vectors in sorted order
-            for (const auto& [index, et] : jFexLRJetEtWithIndex) {
-                const auto& jet = (*L1_jFexLRJetRoI)[index];
-
-                jFexLRJEtIndexValues.push_back(static_cast<unsigned int>(index));
-                jFexLRJEtValues.push_back(et);
-                jFexLRJEtaValues.push_back(jet->eta());
-                jFexLRJPhiValues.push_back(jet->phi());
-
-            }
-
-            // Leading jet
-            if (!jFexLRJetEtWithIndex.empty()) {
-                const auto& leading = (*L1_jFexLRJetRoI)[jFexLRJetEtWithIndex[0].first];
-                jFexLRJLeadingEtValues.push_back(jFexLRJEtValues[0]);
-                jFexLRJLeadingEtaValues.push_back(leading->eta());
-                jFexLRJLeadingPhiValues.push_back(leading->phi());
-            }
-
-            // Subleading jet
-            if (jFexLRJetEtWithIndex.size() > 1) {
-                const auto& subleading = (*L1_jFexLRJetRoI)[jFexLRJetEtWithIndex[1].first];
-                jFexLRJSubleadingEtValues.push_back(jFexLRJEtValues[1]);
-                jFexLRJSubleadingEtaValues.push_back(subleading->eta());
-                jFexLRJSubleadingPhiValues.push_back(subleading->phi());
-            }
-
-            // Temporary vector for sorting by Et
-            std::vector<std::pair<size_t, double>> gFexSRJetEtWithIndex;
-
-            for (size_t i = 0; i < L1_gFexSRJetRoI->size(); ++i) {
-                const auto& jet = (*L1_gFexSRJetRoI)[i];
-                double et = jet->et() / 1000.0; // Already in GeV
-                gFexSRJetEtWithIndex.emplace_back(i, et);
-            }
-
-            // Sort descending by Et
-            std::sort(gFexSRJetEtWithIndex.begin(), gFexSRJetEtWithIndex.end(),
-                    [](const std::pair<size_t, double>& a, const std::pair<size_t, double>& b) {
-                        return a.second > b.second;
-                    });
-
-            // Fill vectors in sorted order
-            unsigned int gfex_it = 0;
-            for (const auto& [index, et] : gFexSRJetEtWithIndex) {
-                const auto& jet = (*L1_gFexSRJetRoI)[index];
-
-                gFexSRJEtIndexValues.push_back(static_cast<unsigned int>(index));
-                gFexSRJEtValues.push_back(et);
-                gFexSRJEtaValues.push_back(jet->eta());
-                gFexSRJPhiValues.push_back(jet->phi());
-
-                if (et <= 0) continue;
-
-                // Digitize each variable
-                int phi_bin = digitizeInputJetPhi(jet->phi());
-                int eta_bin = digitizeInputJetEta(jet->eta(), etaAltRange);
-                int et_bin  = digitize(et, et_bit_length_,
-                              static_cast<double>(et_min_), static_cast<double>(et_max_));
-                                        
-                // 2. Build binary string (for debug or text output)
-                std::stringstream binary_ss;
-                binary_ss << std::bitset<phi_bit_length_>(phi_bin) << "|"
-                        << std::bitset<eta_bit_length_>(eta_bin) << "|"
-                        << std::bitset<et_bit_length_>(et_bin);
-                std::string binary_word = binary_ss.str();
-
-                // 3. Pack into 27-bit word (stored as uint32_t)
-                uint32_t packed_word = (phi_bin << (eta_bit_length_ + et_bit_length_)) |
-                                    (eta_bin << et_bit_length_) |
-                                    (et_bin);
-
-                // 4. Write to output file
-                if (iEvt < maxDatEvents) {
-                    if (gfex_it == 0) {
-                        f_gfex << "Event : " << std::dec << iEvt << "\n";
-                    }
-                    f_gfex << "0x" << std::hex << std::setw(2) << std::setfill('0') << gfex_it
-                            << " " << binary_word
-                            << " 0x" << std::setw(8) << std::setfill('0') << packed_word << "\n";
-                    gfex_it++;
-                }
-            }
-
-            // Leading jet
-            if (!gFexSRJetEtWithIndex.empty()) {
-                const auto& leading = (*L1_gFexSRJetRoI)[gFexSRJetEtWithIndex[0].first];
-                gFexSRJLeadingEtValues.push_back(gFexSRJEtValues[0]);
-                gFexSRJLeadingEtaValues.push_back(leading->eta());
-                gFexSRJLeadingPhiValues.push_back(leading->phi());
-            }
-
-            // Subleading jet
-            if (gFexSRJetEtWithIndex.size() > 1) {
-                const auto& subleading = (*L1_gFexSRJetRoI)[gFexSRJetEtWithIndex[1].first];
-                gFexSRJSubleadingEtValues.push_back(gFexSRJEtValues[1]);
-                gFexSRJSubleadingEtaValues.push_back(subleading->eta());
-                gFexSRJSubleadingPhiValues.push_back(subleading->phi());
-            }
-
-
-            // Temporary vector for sorting by Et
-            std::vector<std::pair<size_t, double>> gFexLRJetEtWithIndex;
-
-            for (size_t i = 0; i < L1_gFexLRJetRoI->size(); ++i) {
-                const auto& jet = (*L1_gFexLRJetRoI)[i];
-                double et = jet->et() / 1000.0; // already in GeV
-                gFexLRJetEtWithIndex.emplace_back(i, et);
-            }
-
-            // Sort descending by Et
-            std::sort(gFexLRJetEtWithIndex.begin(), gFexLRJetEtWithIndex.end(),
-                    [](const std::pair<size_t, double>& a, const std::pair<size_t, double>& b) {
-                        return a.second > b.second;
-                    });
-
-            // Fill vectors in sorted order
-            for (const auto& [index, et] : gFexLRJetEtWithIndex) {
-                const auto& jet = (*L1_gFexLRJetRoI)[index];
-
-                gFexLRJEtIndexValues.push_back(static_cast<unsigned int>(index));
-                gFexLRJEtValues.push_back(et);
-                gFexLRJEtaValues.push_back(jet->eta());
-                gFexLRJPhiValues.push_back(jet->phi());
-            }
-
-            // Leading jet
-            if (!gFexLRJetEtWithIndex.empty()) {
-                const auto& leading = (*L1_gFexLRJetRoI)[gFexLRJetEtWithIndex[0].first];
-                gFexLRJLeadingEtValues.push_back(gFexLRJEtValues[0]);
-                gFexLRJLeadingEtaValues.push_back(leading->eta());
-                gFexLRJLeadingPhiValues.push_back(leading->phi());
-            }
-
-            // Subleading jet
-            if (gFexLRJetEtWithIndex.size() > 1) {
-                const auto& subleading = (*L1_gFexLRJetRoI)[gFexLRJetEtWithIndex[1].first];
-                gFexLRJSubleadingEtValues.push_back(gFexLRJEtValues[1]);
-                gFexLRJSubleadingEtaValues.push_back(subleading->eta());
-                gFexLRJSubleadingPhiValues.push_back(subleading->phi());
-            }
+            // AOD jFEX/gFEX SRJ + LRJ trees and their f_jfex/f_gfex memory prints removed: AOD (non-resim) FEX dropped with the GEP-only migration; DAOD code in cachedScripts/HERNTupler_DAOD_20261126.C
 
             // GEP EtaSK tower collection -- THE main LRJ constituent input.
             // Sort input towers by E_T descending only (no eta/phi tie-break); the
@@ -4127,6 +3920,12 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
             gFexMETRmsSim        = gepIn_gFexRhoRMSMet      / 1000.0;
             gFexMETPhiRmsSim     = gepIn_gFexRhoRMSMetPhi;
             gFexSumETRmsSim      = gepIn_gFexRhoRMSSumEt    / 1000.0;
+            // -999 MeV reset passes through as -999, since a component can be legitimately negative
+            auto simComponentGeV = [](float mev) { return mev == -999.0f ? -999.0 : mev / 1000.0; };
+            gFexMHXJwoJSim = simComponentGeV(gepIn_gFexJwoJMhtX);
+            gFexMHYJwoJSim = simComponentGeV(gepIn_gFexJwoJMhtY);
+            gFexMSXJwoJSim = simComponentGeV(gepIn_gFexJwoJMstX);
+            gFexMSYJwoJSim = simComponentGeV(gepIn_gFexJwoJMstY);
             jFexMET              = gepIn_jFexMet        / 1000.0;
 
             // Event ID from GEP ntuple
@@ -4149,90 +3948,22 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
             // metCoreEMPFlow_SoftClus_X  = 0.0; metCoreEMPFlow_SoftClus_Y  = 0.0; metCoreEMPFlow_SoftClus_SumET  = 0.0; metCoreEMPFlow_SoftClus_MET  = 0.0;
             // metCoreEMPFlow_PVSoftTrk_X = 0.0; metCoreEMPFlow_PVSoftTrk_Y = 0.0; metCoreEMPFlow_PVSoftTrk_SumET = 0.0; metCoreEMPFlow_PVSoftTrk_MET = 0.0;
 
-            if (L1_gMHTComponentsJwoj) {
-                for (size_t i = 0; i < L1_gMHTComponentsJwoj->size(); ++i) {
-                    const auto& mht = (*L1_gMHTComponentsJwoj)[i];
-                    gMHX = mht->METquantityOne() / 1000.0;
-                    gMHY = mht->METquantityTwo() / 1000.0;
-                }
-            }
-            if (L1_gMSTComponentsJwoj) {
-                for (size_t i = 0; i < L1_gMSTComponentsJwoj->size(); ++i) {
-                    const auto& mst = (*L1_gMSTComponentsJwoj)[i];
-                    gMSX = mst->METquantityOne() / 1000.0;
-                    gMSY = mst->METquantityTwo() / 1000.0;
-                }
-            }
-            if (L1_gMETComponentsJwoj) {
-                for (size_t i = 0; i < L1_gMETComponentsJwoj->size(); ++i) {
-                    const auto& metTotal = (*L1_gMETComponentsJwoj)[i];
-                    gMETX = metTotal->METquantityOne() / 1000.0;
-                    gMETY = metTotal->METquantityTwo() / 1000.0;
-                }
-            }
-            if (L1_gScalarEJwoj) {
-                for (size_t i = 0; i < L1_gScalarEJwoj->size(); ++i) {
-                    const auto& metScalar = (*L1_gScalarEJwoj)[i];
-                    gMET   = metScalar->METquantityOne() / 1000.0;
-                    gSumET = metScalar->SumEt() / 1000.0;
-                }
-            }
+            // gFexMETTree / gFexMETNoiseCutTree / gFexMETRmsTree fills removed: AOD (non-resim) FEX dropped with the GEP-only migration; DAOD code in cachedScripts/HERNTupler_DAOD_20261126.C
 
-            // --- gFEX MET NoiseCut ---
-            if (L1_gMETComponentsNoiseCut) {
-                for (size_t i = 0; i < L1_gMETComponentsNoiseCut->size(); ++i) {
-                    const auto& metTotal = (*L1_gMETComponentsNoiseCut)[i];
-                    gMETX_NC = metTotal->METquantityOne() / 1000.0;
-                    gMETY_NC = metTotal->METquantityTwo() / 1000.0;
+            // --- MET_Truth (GEP ntuple MET_Truth_<term>_{mpx,mpy,sumet}) ---
+            {
+                double* mx[4]    = {&metTruthNonIntX,     &metTruthIntX,     &metTruthIntOutX,     &metTruthIntMuonsX};
+                double* my[4]    = {&metTruthNonIntY,     &metTruthIntY,     &metTruthIntOutY,     &metTruthIntMuonsY};
+                double* sumet[4] = {&metTruthNonIntSumET, &metTruthIntSumET, &metTruthIntOutSumET, &metTruthIntMuonsSumET};
+                double* mag[4]   = {&metTruthNonInt,      &metTruthInt,      &metTruthIntOut,      &metTruthIntMuons};
+                const double toGeV = metTruthInGeV ? 1.0 : 1.0 / 1000.0;
+                for (size_t t = 0; t < 4; ++t) {
+                    if (!hasMetTruthTerm[t]) continue;
+                    *mx[t]    = gepIn_metTruthMpx[t]   * toGeV;
+                    *my[t]    = gepIn_metTruthMpy[t]   * toGeV;
+                    *sumet[t] = gepIn_metTruthSumet[t] * toGeV;
+                    *mag[t]   = std::sqrt(*mx[t] * *mx[t] + *my[t] * *my[t]);
                 }
-            }
-            gMET_NC = std::sqrt(gMETX_NC * gMETX_NC + gMETY_NC * gMETY_NC);
-            if (L1_gScalarENoiseCut) {
-                for (size_t i = 0; i < L1_gScalarENoiseCut->size(); ++i) {
-                    gSumET_NC = (*L1_gScalarENoiseCut)[i]->SumEt() / 1000.0;
-                }
-            }
-
-            // --- gFEX MET Rms ---
-            if (L1_gMETComponentsRms) {
-                for (size_t i = 0; i < L1_gMETComponentsRms->size(); ++i) {
-                    const auto& metTotal = (*L1_gMETComponentsRms)[i];
-                    gMETX_Rms = metTotal->METquantityOne() / 1000.0;
-                    gMETY_Rms = metTotal->METquantityTwo() / 1000.0;
-                }
-            }
-            gMET_Rms = std::sqrt(gMETX_Rms * gMETX_Rms + gMETY_Rms * gMETY_Rms);
-            if (L1_gScalarERms) {
-                for (size_t i = 0; i < L1_gScalarERms->size(); ++i) {
-                    gSumET_Rms = (*L1_gScalarERms)[i]->SumEt() / 1000.0;
-                }
-            }
-
-            // --- MET_Truth ---
-            if (MET_Truth) {
-                //std::cout << "MET_Truth terms available:\n";
-                /*for (const xAOD::MissingET* m : *MET_Truth){
-                    if(iEvt <= 5){
-                        //std::cout << "  name=" << m->name() << "  met=" << std::sqrt(m->mpx()*m->mpx()+m->mpy()*m->mpy())/1000.0 << " GeV\n";
-                    }
-                }*/
-                    
-
-                auto fillTruthTerm = [&](const std::string& key,
-                                         double& mx, double& my, double& sumet, double& mag) {
-                    auto it = MET_Truth->find(key);
-                    if (it != MET_Truth->end()) {
-                        const xAOD::MissingET* m = *it;
-                        mx    = m->mpx()   / 1000.0;
-                        my    = m->mpy()   / 1000.0;
-                        sumet = m->sumet() / 1000.0;
-                        mag   = std::sqrt(mx * mx + my * my);
-                    }
-                };
-                fillTruthTerm("NonInt",   metTruthNonIntX,   metTruthNonIntY,   metTruthNonIntSumET,   metTruthNonInt);
-                fillTruthTerm("Int",      metTruthIntX,      metTruthIntY,      metTruthIntSumET,      metTruthInt);
-                fillTruthTerm("IntOut",   metTruthIntOutX,   metTruthIntOutY,   metTruthIntOutSumET,   metTruthIntOut);
-                fillTruthTerm("IntMuons", metTruthIntMuonsX, metTruthIntMuonsY, metTruthIntMuonsSumET, metTruthIntMuons);
             }
 
             // Helper: fill per-term variables from a named term in a MissingET container
@@ -4296,6 +4027,10 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
                 hltAntiKt4SRJSubleadingEtaValues.push_back(subleading->eta());
                 hltAntiKt4SRJSubleadingPhiValues.push_back(subleading->phi());
             }
+
+            // HLT PFlow small-R and CSSK SoftDrop large-R jets
+            hltAntiKt4EMPFlowJetTrees.set(gepHltSmallRJets ? gepHltSmallRJets->get() : nullptr);
+            hltAntiKt10EMPFlowCSSKSDJetTrees.set(gepHltLargeRSDJets.get());
 
             // --- Loop over L1_gFexLRJetRoI ---
             //for (const auto& el : *gFexLRJets) {
@@ -4628,24 +4363,24 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
             gepSubleadingWTAConeCellsTowersSKJetsTree->Fill();
             gepSubleadingWTAConeBasicClustersSKJetsTree->Fill();
             //topo422Tree->Fill();  // disabled: topo422 clusters no longer written out
-            gFexSRJTree->Fill();
-            gFexLeadingSRJTree->Fill();
-            gFexSubleadingSRJTree->Fill();
-            gFexLRJTree->Fill();
-            gFexLeadingLRJTree->Fill();
-            gFexSubleadingLRJTree->Fill();
+            //gFexSRJTree->Fill();  // disabled: AOD FEX dropped (GEP-only inputs)
+            //gFexLeadingSRJTree->Fill();  // disabled: AOD FEX dropped (GEP-only inputs)
+            //gFexSubleadingSRJTree->Fill();  // disabled: AOD FEX dropped (GEP-only inputs)
+            //gFexLRJTree->Fill();  // disabled: AOD FEX dropped (GEP-only inputs)
+            //gFexLeadingLRJTree->Fill();  // disabled: AOD FEX dropped (GEP-only inputs)
+            //gFexSubleadingLRJTree->Fill();  // disabled: AOD FEX dropped (GEP-only inputs)
             inTimeAntiKt4TruthJetsTree->Fill();
             leadingInTimeAntiKt4TruthJetsTree->Fill();
             subleadingInTimeAntiKt4TruthJetsTree->Fill();
             outOfTimeAntiKt4TruthJetsTree->Fill();
             leadingOutOfTimeAntiKt4TruthJetsTree->Fill();
             subleadingOutOfTimeAntiKt4TruthJetsTree->Fill();
-            jFexSRJTree->Fill();
-            jFexLeadingSRJTree->Fill();
-            jFexSubleadingSRJTree->Fill();
-            jFexLRJTree->Fill();
-            jFexLeadingLRJTree->Fill();
-            jFexSubleadingLRJTree->Fill();
+            //jFexSRJTree->Fill();  // disabled: AOD FEX dropped (GEP-only inputs)
+            //jFexLeadingSRJTree->Fill();  // disabled: AOD FEX dropped (GEP-only inputs)
+            //jFexSubleadingSRJTree->Fill();  // disabled: AOD FEX dropped (GEP-only inputs)
+            //jFexLRJTree->Fill();  // disabled: AOD FEX dropped (GEP-only inputs)
+            //jFexLeadingLRJTree->Fill();  // disabled: AOD FEX dropped (GEP-only inputs)
+            //jFexSubleadingLRJTree->Fill();  // disabled: AOD FEX dropped (GEP-only inputs)
             jFexSRJSimTree->Fill();
             jFexLeadingSRJSimTree->Fill();
             jFexSubleadingSRJSimTree->Fill();
@@ -4666,6 +4401,8 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
             hltAntiKt4EMTopoJetsTree->Fill();
             leadingHltAntiKt4EMTopoJetsTree->Fill();
             subleadingHltAntiKt4EMTopoJetsTree->Fill();
+            hltAntiKt4EMPFlowJetTrees.fill();
+            hltAntiKt10EMPFlowCSSKSDJetTrees.fill();
             recoAntiKt10UFOCSSKJets->Fill();
             leadingRecoAntiKt10UFOCSSKJets->Fill();
             subleadingRecoAntiKt10UFOCSSKJets->Fill();
@@ -4693,9 +4430,9 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
                 gepLeadingWTAConeCellsTowersEtaSKCalibJetsTree->Fill();
                 gepSubleadingWTAConeCellsTowersEtaSKCalibJetsTree->Fill();
             }
-            gFexMETTree->Fill();
-            gFexMETNoiseCutTree->Fill();
-            gFexMETRmsTree->Fill();
+            //gFexMETTree->Fill();  // disabled: AOD FEX dropped (GEP-only inputs)
+            //gFexMETNoiseCutTree->Fill();  // disabled: AOD FEX dropped (GEP-only inputs)
+            //gFexMETRmsTree->Fill();  // disabled: AOD FEX dropped (GEP-only inputs)
             metTruthTree->Fill();
             // metCoreAntiKt4EMTopoTree->Fill();
             // metCoreAntiKt4EMPFlowTree->Fill();
@@ -4705,11 +4442,10 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
             jFexMETTree->Fill();
             for (auto* cells : cellsPassthroughs) cells->fill();
         } // loop through events
-        std::cout << "for jz: " << jzSlice << " these many events passed: " << passedEventsCounter << " out of: " << event.getEntries() << "\n";
+        std::cout << "for jz: " << jzSlice << " these many events passed: " << passedEventsCounter << " out of: " << nEventsToProcess << "\n";
         //std::cout << "leading not 0 truth: " << truthLeadingNot0 << " , PU leading not 0: " << puLeadingNot0 << "\n";
         std::cout << "closing files" << "\n";
         gf->Close();
-        f->Close();
     } // loop through filenames
     outputFile->cd();
     std::cout << "writing output file" << "\n";
@@ -4738,24 +4474,24 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
     gepSubleadingWTAConeCellsTowersSKJetsTree->Write("", TObject::kOverwrite);
     gepSubleadingWTAConeBasicClustersSKJetsTree->Write("", TObject::kOverwrite);
     //topo422Tree->Write("", TObject::kOverwrite);  // disabled: topo422 clusters no longer written out
-    gFexSRJTree->Write("", TObject::kOverwrite);
-    gFexLeadingSRJTree->Write("", TObject::kOverwrite);
-    gFexSubleadingSRJTree->Write("", TObject::kOverwrite);
-    gFexLRJTree->Write("", TObject::kOverwrite);
-    gFexLeadingLRJTree->Write("", TObject::kOverwrite);
-    gFexSubleadingLRJTree->Write("", TObject::kOverwrite);
+    //gFexSRJTree->Write("", TObject::kOverwrite);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexLeadingSRJTree->Write("", TObject::kOverwrite);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexSubleadingSRJTree->Write("", TObject::kOverwrite);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexLRJTree->Write("", TObject::kOverwrite);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexLeadingLRJTree->Write("", TObject::kOverwrite);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexSubleadingLRJTree->Write("", TObject::kOverwrite);  // disabled: AOD FEX dropped (GEP-only inputs)
     inTimeAntiKt4TruthJetsTree->Write("", TObject::kOverwrite);
     leadingInTimeAntiKt4TruthJetsTree->Write("", TObject::kOverwrite);
     subleadingInTimeAntiKt4TruthJetsTree->Write("", TObject::kOverwrite);
     outOfTimeAntiKt4TruthJetsTree->Write("", TObject::kOverwrite);
     leadingOutOfTimeAntiKt4TruthJetsTree->Write("", TObject::kOverwrite);
     subleadingOutOfTimeAntiKt4TruthJetsTree->Write("", TObject::kOverwrite);
-    jFexSRJTree->Write("", TObject::kOverwrite);
-    jFexLeadingSRJTree->Write("", TObject::kOverwrite);
-    jFexSubleadingSRJTree->Write("", TObject::kOverwrite);
-    jFexLRJTree->Write("", TObject::kOverwrite);
-    jFexLeadingLRJTree->Write("", TObject::kOverwrite);
-    jFexSubleadingLRJTree->Write("", TObject::kOverwrite);
+    //jFexSRJTree->Write("", TObject::kOverwrite);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexLeadingSRJTree->Write("", TObject::kOverwrite);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexSubleadingSRJTree->Write("", TObject::kOverwrite);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexLRJTree->Write("", TObject::kOverwrite);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexLeadingLRJTree->Write("", TObject::kOverwrite);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //jFexSubleadingLRJTree->Write("", TObject::kOverwrite);  // disabled: AOD FEX dropped (GEP-only inputs)
     jFexSRJSimTree->Write("", TObject::kOverwrite);
     jFexLeadingSRJSimTree->Write("", TObject::kOverwrite);
     jFexSubleadingSRJSimTree->Write("", TObject::kOverwrite);
@@ -4780,6 +4516,8 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
     hltAntiKt4EMTopoJetsTree->Write("", TObject::kOverwrite);
     leadingHltAntiKt4EMTopoJetsTree->Write("", TObject::kOverwrite);
     subleadingHltAntiKt4EMTopoJetsTree->Write("", TObject::kOverwrite);
+    hltAntiKt4EMPFlowJetTrees.write();
+    hltAntiKt10EMPFlowCSSKSDJetTrees.write();
     recoAntiKt10UFOCSSKJets->Write("", TObject::kOverwrite);
     leadingRecoAntiKt10UFOCSSKJets->Write("", TObject::kOverwrite);
     subleadingRecoAntiKt10UFOCSSKJets->Write("", TObject::kOverwrite);
@@ -4807,9 +4545,9 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
         gepLeadingWTAConeCellsTowersEtaSKCalibJetsTree->Write("", TObject::kOverwrite);
         gepSubleadingWTAConeCellsTowersEtaSKCalibJetsTree->Write("", TObject::kOverwrite);
     }
-    gFexMETTree->Write("", TObject::kOverwrite);
-    gFexMETNoiseCutTree->Write("", TObject::kOverwrite);
-    gFexMETRmsTree->Write("", TObject::kOverwrite);
+    //gFexMETTree->Write("", TObject::kOverwrite);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexMETNoiseCutTree->Write("", TObject::kOverwrite);  // disabled: AOD FEX dropped (GEP-only inputs)
+    //gFexMETRmsTree->Write("", TObject::kOverwrite);  // disabled: AOD FEX dropped (GEP-only inputs)
     metTruthTree->Write("", TObject::kOverwrite);
     // metCoreAntiKt4EMTopoTree->Write("", TObject::kOverwrite);
     // metCoreAntiKt4EMPFlowTree->Write("", TObject::kOverwrite);
@@ -4823,6 +4561,8 @@ void nTupler(bool signalBool, std::string signalString, unsigned int etaAltRange
         std::cout << "WARNING: " << nEventsWithoutAntiKt4TruthJets
                   << " event(s) had no AntiKt4TruthJets in the DAOD; antiKt4TruthJetsTree is empty for them\n";
     }
+    hltAntiKt4EMPFlowJetTrees.report();
+    hltAntiKt10EMPFlowCSSKSDJetTrees.report();
     outputFile->Close();
     std::cout << "Processing complete." << endl;
     //std::cout << "higgsPassEventCounter: " << higgsPassEventCounter << "\n";
@@ -4901,11 +4641,18 @@ void HERNTupler(){
 // Called as: root -b -q 'HERNTupler.C+(signalBool, "signalString", algoVersion, jzSlice, specialJZ0, "outputDir", "daodFile", "gepFile", "fileSuffix", pileup)'
 // etaAltRange is derived automatically from algoVersion. pileup defaults to 200.
 // writeCells adds gepCellsTree/offlineCellsTree (set by submit_ntupler.py --write-cells only).
+// campaign: "mc21" or "mc23", selects the output name and the dijet normalization constants.
 void HERNTupler(bool signalBool, std::string signalString, unsigned int algoVersion,
                 unsigned int jzSlice, bool specialJZ0,
                 std::string outputDir, std::string daodFile, std::string gepFile,
-                std::string fileSuffix, unsigned int pileup = 200, bool writeCells = false) {
+                std::string fileSuffix, unsigned int pileup = 200, bool writeCells = false,
+                std::string campaign = "mc21") {
     unsigned int etaAltRange = eta_range_;  // 9.8 / 0.1, both versions
+    if (campaign != "mc21" && campaign != "mc23") {
+        std::cerr << "FATAL: campaign must be mc21 or mc23, got '" << campaign << "'\n";
+        gSystem->Exit(1);
+    }
+    is_mc23_ = (campaign == "mc23");
 
     nTupler(signalBool, signalString, etaAltRange, algoVersion,
             jzSlice, specialJZ0,

@@ -62,6 +62,13 @@
 #                   share one output directory with the other pileup's.
 #                   Omit to merge everything found, regardless of pileup (the default,
 #                   and correct as long as only one pileup is present).
+#                   mc23 outputs carry r17880 = PU200, r17879 = PU140, r17883 = PU0 instead.
+#   --campaign C    emulator/MET: merge only the mc23 or only the mc21 outputs (default: both).
+#
+# mc23 emulator/MET outputs are merged only when every ntuple of the sample's list(s)
+# (ntupleLists_mc23/, make_ntuple_file_lists.sh) has its _file<N> piece: the analysis pairs the
+# merged output with the ntuples entry by entry, so one missing piece would shift all events after it.
+# The missing <N> are printed; redo them with the submit script's --fidx.
 
 set -euo pipefail
 
@@ -82,7 +89,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODE="emulator"
 # Emulation outputs made from the JES-calibrated WTACone jets (use_calibrated_wtacone_jets_ in
 # jetTaggerEmulation.cc / metEmulation.cc). Uncalibrated productions:
-#   outputNTuplesDev_gjTowerSamples_towerEtCutFixed/ and outputNTuplesDev_METv3/
+#   outputNTuplesDev_gjTowerSamples_towerEtCutFixed/ and outputNTuplesDev_METv4_UncalibJets/ (METv3/ = DAOD era)
 EMULATOR_DIR="/data/larsonma/LargeRadiusJets/outputNTuplesDev_CalibJets/"
 MET_DIR="/data/larsonma/GEPMET/outputNTuplesDev_METv4_CalibJets/"
 NTUPLE_DIR="/data/larsonma/GEPHadronicEventReconstruction/ntuples/"
@@ -101,6 +108,7 @@ EXPLICIT_DIR=""
 SAMPLE_FILTER=""
 VERSION_FILTER=""
 PU=""   # empty = merge every pileup scenario found
+CAMPAIGN=""   # empty = merge the outputs of both campaigns
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -118,6 +126,7 @@ while [[ $# -gt 0 ]]; do
         --sample)   SAMPLE_FILTER="$2"; shift ;;
         --version)  VERSION_FILTER="$2"; shift ;;
         --pu)       PU="$2"; shift ;;
+        --campaign) CAMPAIGN="$2"; shift ;;
         --debug)    DEBUG=1 ;;
         -*)         echo "Unknown option: $1"; exit 1 ;;
         *)          EXPLICIT_DIR="$1" ;;
@@ -131,8 +140,11 @@ fi
 if [[ -n "$VERSION_FILTER" && "$MODE" != "ntuples" ]]; then
     echo "[error] --version is only valid in --ntuples mode"; exit 1
 fi
-if [[ -n "$PU" && "$PU" != "140" && "$PU" != "200" ]]; then
-    echo "[error] --pu must be 140 or 200 (got: $PU)"; exit 1
+if [[ -n "$PU" && "$PU" != "140" && "$PU" != "200" && "$PU" != "0" ]]; then
+    echo "[error] --pu must be 0 or 140 or 200 (got: $PU)"; exit 1
+fi
+if [[ -n "$CAMPAIGN" && ( "$MODE" != "emulator" && "$MODE" != "met" || ! "$CAMPAIGN" =~ ^mc2[13]$ ) ]]; then
+    echo "[error] --campaign is mc23 or mc21, in emulator or --met mode (got: $CAMPAIGN)"; exit 1
 fi
 
 # The reconstruction tag in the file name encodes the pileup scenario: PU200 samples
@@ -141,11 +153,28 @@ fi
 # which land in the same directory for both scenarios.
 pu_reco_tag() {
     case "$1" in
+        0) echo "r16128" ;;
         140) echo "r16129" ;;
         *)   echo "r16130" ;;
     esac
 }
 RECO_TAG="$(pu_reco_tag "${PU:-200}")"
+case "${PU:-200}" in 0) RECO_TAG_MC23="r17883" ;; 140) RECO_TAG_MC23="r17879" ;; *) RECO_TAG_MC23="r17880" ;; esac
+
+# Prints what an mc23 output still lacks, or nothing if it is complete (or mc21).
+# The list names are the output's sample part, with JZ0-JZ9 pooled in this order for the background.
+missing_mc23_pieces() {
+    local base="$1" expected n missing=""
+    [[ "$(basename "$base")" =~ ^mc23_.*_r[0-9]+_ ]] || return 0
+    local lists="${NTUPLE_LISTS}/PU*/*/${BASH_REMATCH[0]/_JZ_/_JZ[0-9]_}DAOD_NTUPLE_GEP.txt"
+    expected=$(cat $lists 2>/dev/null | wc -l) || true
+    if [[ "$expected" -eq 0 ]]; then echo "no ntuple list $lists"; return 0; fi
+    for (( n = 0; n < expected; n++ )); do [[ -e "${base}_file${n}.root" ]] || missing+=" $n"; done
+    [[ -z "$missing" ]] || echo "missing _file<N> of $expected, N =$missing"
+    [[ ! -e "${base}_file${expected}.root" ]] || echo "more pieces than the $expected listed ntuples (left from an older production?)"
+}
+export -f missing_mc23_pieces
+export NTUPLE_LISTS="$SCRIPT_DIR/ntupleLists_mc23"
 
 # --- hadd helper (runs in a subshell for parallel execution) ---
 run_hadd() {
@@ -187,6 +216,13 @@ run_hadd() {
     fi
 
     local n="${#inputs[@]}"
+
+    local missing
+    missing=$(missing_mc23_pieces "$base")
+    if [[ -n "$missing" ]]; then
+        echo "[error] not merged: $(basename "$out"): $missing" >&2
+        return 1
+    fi
 
     if [[ "$debug" -eq 1 ]]; then
         echo "[debug] Sorted input order for $(basename "$out"):"
@@ -284,12 +320,13 @@ if [[ "$MODE" == "emulator" || "$MODE" == "met" ]]; then
     # PU200 and PU140 outputs share this directory, so restrict by reconstruction
     # tag when --pu is given. Without it every base found is merged, each against
     # its own _file<N> inputs.
-    [[ -n "$PU" ]] && echo "Restricting merge to PU${PU} outputs (${RECO_TAG})"
+    [[ -n "$PU" ]] && echo "Restricting merge to PU${PU} outputs (${RECO_TAG}, mc23: ${RECO_TAG_MC23})"
 
     declare -A bases
     while IFS= read -r -d '' f; do
         base=$(basename "$f" | sed 's/_file[0-9][0-9]*\.root$//')
-        [[ -n "$PU" && "$base" != *"_${RECO_TAG}_"* ]] && continue
+        [[ -n "$PU" && "$base" != *"_${RECO_TAG}_"* && "$base" != *"_${RECO_TAG_MC23}_"* ]] && continue
+        [[ -n "$CAMPAIGN" && "$base" != "${CAMPAIGN}_"* ]] && continue
         bases["${DIR}${base}"]=1
     done < <(find "$DIR" -maxdepth 1 -name '*_file[0-9]*.root' -print0 | sort -zV)
 
@@ -349,6 +386,10 @@ else
 
     # An explicitly given PU140 tree without --pu would otherwise look for r16130
     # JZ slice files and find nothing, so infer the tag from the directory name.
+    if [[ -z "$PU" && "$DIR" == *PU0* ]]; then
+        RECO_TAG="$(pu_reco_tag 0)"
+        echo "[pileup] $DIR looks like a PU0 tree — using $RECO_TAG for the JZ merge"
+    fi
     if [[ -z "$PU" && "$DIR" == *PU140* ]]; then
         RECO_TAG="$(pu_reco_tag 140)"
         echo "[pileup] $DIR looks like a PU140 tree — using $RECO_TAG for the JZ merge"

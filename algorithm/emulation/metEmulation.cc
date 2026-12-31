@@ -17,6 +17,7 @@
 #include "TSystem.h"
 #include "TDirectory.h"
 #include "TROOT.h"
+#include "TError.h"
 #include <cstdio>
 #include "TRandom3.h"
 #include "emulationHelperFunctions_MET.h"
@@ -25,13 +26,21 @@
 // apply_gep_jes_calibration_ = true) instead of the uncalibrated ones, and write to their own output
 // directory. Switch together with jetTaggerEmulation.cc, metAnalysisAndRates.C, largeRJetAnalysisCore.h,
 // largeRJetStateRegistry.h and the condor scripts (hadd_emulator_outputs.sh).
+// Only the DEFAULT: metEmulation's useCalibratedWTAConeJets argument picks the production per call
+// (condor: submit_met_emulation.py --uncalib).
 const bool use_calibrated_wtacone_jets_ = true;
-const std::string met_output_dir_ = use_calibrated_wtacone_jets_ ? "/data/larsonma/GEPMET/outputNTuplesDev_METv4_CalibJets/"
-                                                                 : "/data/larsonma/GEPMET/outputNTuplesDev_METv3/";
+
+// Output directory of each production. Uncalibrated = GEP-only (v45) era; outputNTuplesDev_METv3/ is the
+// DAOD-era uncalibrated production and is not event-aligned with the current ntuples.
+std::string metOutputDir(bool calibrated) {
+    return calibrated ? "/data/larsonma/GEPMET/outputNTuplesDev_METv4_CalibJets/"
+                      : "/data/larsonma/GEPMET/outputNTuplesDev_METv4_UncalibJets/";
+}
+const std::string met_output_dir_ = metOutputDir(use_calibrated_wtacone_jets_);
 
 // Input tree of the WTACone CellsTowers jets of one PU-suppression variant ("", "SK" or "EtaSK")
-std::string wtaConeCellsTowersJetsTreeName(const std::string& variant) {
-    return "gepWTAConeCellsTowers" + variant + (use_calibrated_wtacone_jets_ ? "CalibJetsTree" : "JetsTree");
+std::string wtaConeCellsTowersJetsTreeName(const std::string& variant, bool calibrated = use_calibrated_wtacone_jets_) {
+    return "gepWTAConeCellsTowers" + variant + (calibrated ? "CalibJetsTree" : "JetsTree");
 }
 
 
@@ -42,7 +51,8 @@ void eventLoop(std::string inputNTuplePath, std::string outputNTuplePath,
                bool useEtaSKObjects = false,
                double towerScaleFactor = 1.0, double jetScaleFactor = 1.0,
                bool useGEPJwoJ = false,
-               GEPJwoJParams jwojParams = makeUniformGEPJwoJParams(10.0, 1.0, 1.0, 1)) {
+               GEPJwoJParams jwojParams = makeUniformGEPJwoJParams(10.0, 1.0, 1.0, 1),
+               bool useCalibratedWTAConeJets = use_calibrated_wtacone_jets_) {   // false = uncalibrated *JetsTree trees
     // NOTE: towerScaleFactor / jetScaleFactor are scalar weights applied when
     // combining tower and jet MET into the total MET. They are intended as a
     // placeholder for what will eventually be eta-dependent, calibrated scale
@@ -91,7 +101,7 @@ void eventLoop(std::string inputNTuplePath, std::string outputNTuplePath,
     TFile* inputFile = TFile::Open(inputNTuplePath.c_str(), "READ");
     if (!inputFile || inputFile->IsZombie()) {
         std::cerr << "Error: Could not open file " << inputNTuplePath << std::endl;
-        return;
+        gSystem->Exit(1);   // fail the job: a missing piece would shift every later event of the merged output
     }
 
     // Create new output ROOT file containing only MET emulator trees
@@ -105,12 +115,12 @@ void eventLoop(std::string inputNTuplePath, std::string outputNTuplePath,
     TTree* gepCellsTowersTree                  = (TTree*)inputFile->Get("gepCellsTowersTree");
     TTree* gepCellsTowersSKTree                = (TTree*)inputFile->Get("gepCellsTowersSKTree");
     TTree* gepCellsTowersEtaSKTree             = (TTree*)inputFile->Get("gepCellsTowersEtaSKTree");
-    TTree* gepWTAConeCellsTowersJetsTree       = (TTree*)inputFile->Get(wtaConeCellsTowersJetsTreeName("").c_str());
-    TTree* gepWTAConeCellsTowersSKJetsTree     = (TTree*)inputFile->Get(wtaConeCellsTowersJetsTreeName("SK").c_str());
-    TTree* gepWTAConeCellsTowersEtaSKJetsTree  = (TTree*)inputFile->Get(wtaConeCellsTowersJetsTreeName("EtaSK").c_str());
+    TTree* gepWTAConeCellsTowersJetsTree       = (TTree*)inputFile->Get(wtaConeCellsTowersJetsTreeName("", useCalibratedWTAConeJets).c_str());
+    TTree* gepWTAConeCellsTowersSKJetsTree     = (TTree*)inputFile->Get(wtaConeCellsTowersJetsTreeName("SK", useCalibratedWTAConeJets).c_str());
+    TTree* gepWTAConeCellsTowersEtaSKJetsTree  = (TTree*)inputFile->Get(wtaConeCellsTowersJetsTreeName("EtaSK", useCalibratedWTAConeJets).c_str());
     if (!gepWTAConeCellsTowersJetsTree || !gepWTAConeCellsTowersSKJetsTree || !gepWTAConeCellsTowersEtaSKJetsTree) {
-        std::cerr << "Error: " << wtaConeCellsTowersJetsTreeName("") << " (or its SK / EtaSK variant) not found in "
-                  << inputNTuplePath << (use_calibrated_wtacone_jets_ ? " -- calibrated jets need ntuples made with apply_gep_jes_calibration_ = true" : "")
+        std::cerr << "Error: " << wtaConeCellsTowersJetsTreeName("", useCalibratedWTAConeJets) << " (or its SK / EtaSK variant) not found in "
+                  << inputNTuplePath << (useCalibratedWTAConeJets ? " -- calibrated jets need ntuples made with apply_gep_jes_calibration_ = true" : "")
                   << std::endl;
         return;
     }
@@ -245,6 +255,7 @@ void eventLoop(std::string inputNTuplePath, std::string outputNTuplePath,
     }
 
     unsigned int eventsToProcess = gepCellsTowersTree->GetEntries();
+    gErrorAbortLevel = kError;   // from here on only read errors are left, e.g. XRootD: abort, not reuse the last event
     for (unsigned int iEvt = 0; iEvt < eventsToProcess; iEvt++) {
         //std::cout << "-------------------------------------" << "\n";
         //std::cout << "iEvt: " << iEvt << "\n";
@@ -455,9 +466,9 @@ void eventLoop(std::string inputNTuplePath, std::string outputNTuplePath,
         // loop applies the jet/tower overlap removal: on an OR config it would silently delete
         // exactly the high-E_T towers this term is built from, and this algorithm has no jets
         // to remove against in the first place.
-        std::cout << " why is this not showing up" << "\n";
+        //std::cout << " why is this not showing up" << "\n";
         if (useGEPJwoJ) {
-            std::cout << "using GEP JwoJ" << "\n";
+            //std::cout << "using GEP JwoJ" << "\n";
             out_jwojMET       = 0.0; out_jwojMETX      = 0.0; out_jwojMETY     = 0.0;
             out_jwojHardMET   = 0.0; out_jwojHardMETX  = 0.0; out_jwojHardMETY = 0.0;
             out_jwojSoftMET   = 0.0; out_jwojSoftMETX  = 0.0; out_jwojSoftMETY = 0.0;
@@ -484,13 +495,13 @@ void eventLoop(std::string inputNTuplePath, std::string outputNTuplePath,
                 // eta_range_ as the code count, not 1 << eta_bit_length_: the block grid is
                 // eta_range_ codes tall, and a 128-code eta would index past its end.
                 unsigned int towerEta = digitize(towerEtaVec->at(iTower), eta_bit_length_, eta_min_, eta_max_, eta_range_);
-                std::cout << "iTower: " << iTower << "\n";
+                //std::cout << "iTower: " << iTower << "\n";
                 const unsigned int blockEta = towerEta / jwojBlockSize;
                 const unsigned int blockPhi = towerPhi / jwojBlockSize;
                 const unsigned int blockIdx = blockEta * nJwoJPhiBlocks + blockPhi;
 
-                std::cout << "jwojBlockSize: " << jwojBlockSize << "\n";
-                std::cout << "blockEta, blocKphi: " << blockEta << " , " << blockPhi << "\n";
+                //std::cout << "jwojBlockSize: " << jwojBlockSize << "\n";
+                //std::cout << "blockEta, blocKphi: " << blockEta << " , " << blockPhi << "\n";
 
                 if (!jwojBlockSeen[blockIdx]) {
                     jwojBlockSeen[blockIdx] = 1;
@@ -498,7 +509,7 @@ void eventLoop(std::string inputNTuplePath, std::string outputNTuplePath,
                 }
                 jwojBlockEtCode[blockIdx] += towerEt;
                 jwojBlockEtGeV[blockIdx]  += towerEtVec->at(iTower);
-                std::cout << "jwojBlockEtCode[blockIdx]: " << jwojBlockEtCode[blockIdx] << "\n";
+                //std::cout << "jwojBlockEtCode[blockIdx]: " << jwojBlockEtCode[blockIdx] << "\n";
                 jwojTowers.push_back({towerEt, towerPhi, towerEta, blockIdx});
             }
 
@@ -536,7 +547,7 @@ void eventLoop(std::string inputNTuplePath, std::string outputNTuplePath,
                 int blockSinPhi = sinLUTHalf_[blockPhiHalf];
 
                 const int blockEt = static_cast<int>(jwojBlockEtCode[blockIdx]);
-                std::cout << "Hard E_x: " << (blockEt * blockCosPhi) / (1 << (sin_bit_length_ - 1)) << " , Hard E_y: " << (blockEt * blockSinPhi) / (1 << (sin_bit_length_ - 1)) << "\n";
+                //std::cout << "Hard E_x: " << (blockEt * blockCosPhi) / (1 << (sin_bit_length_ - 1)) << " , Hard E_y: " << (blockEt * blockSinPhi) / (1 << (sin_bit_length_ - 1)) << "\n";
                 hardETxByBin[iBin] += (blockEt * blockCosPhi) / (1 << (sin_bit_length_ - 1));
                 hardETyByBin[iBin] += (blockEt * blockSinPhi) / (1 << (sin_bit_length_ - 1));
                 jwojHardSumEt += jwojBlockEtCode[blockIdx];
@@ -557,7 +568,7 @@ void eventLoop(std::string inputNTuplePath, std::string outputNTuplePath,
                 int towerSinPhi = sinLUT_[tower.phiCode];
 
                 const int towerEt = static_cast<int>(tower.etCode);
-                std::cout << "Hard E_x: " << (towerEt * towerCosPhi) / (1 << (sin_bit_length_ - 1)) << " , Hard E_y: " << (towerEt * towerSinPhi) / (1 << (sin_bit_length_ - 1)) << "\n";
+                //std::cout << "Hard E_x: " << (towerEt * towerCosPhi) / (1 << (sin_bit_length_ - 1)) << " , Hard E_y: " << (towerEt * towerSinPhi) / (1 << (sin_bit_length_ - 1)) << "\n";
                 softETxByBin[iBin] += (towerEt * towerCosPhi) / (1 << (sin_bit_length_ - 1));
                 softETyByBin[iBin] += (towerEt * towerSinPhi) / (1 << (sin_bit_length_ - 1));
                 jwojSoftSumEt += tower.etCode;
@@ -657,7 +668,8 @@ void metEmulation(bool signalBool,                 // true = signal sample, fals
                   unsigned int pileup = 200,                 // Pileup scenario of the input sample; tags the output name (r16130 = PU200, r16129 = PU140)
                   bool useGEPJwoJ = false,                   // true = also write the GEP JwoJ MET branches (see the algorithm block in eventLoop)
                   double jwojHardEtThreshold = 10.0,         // Block E_T [GeV] above which a tower block joins the GEP JwoJ hard term
-                  unsigned int jwojBlockSize = 1             // Side of the GEP JwoJ tower block, in towers: 1 (0.1x0.1) or 2 (0.2x0.2)
+                  unsigned int jwojBlockSize = 1,            // Side of the GEP JwoJ tower block, in towers: 1 (0.1x0.1) or 2 (0.2x0.2)
+                  bool useCalibratedWTAConeJets = use_calibrated_wtacone_jets_   // false = uncalibrated WTACone jets, written to metOutputDir(false) under the same filename
                   ) {
 
     if (signalBool) std::cout << "Processing signal: " << signalString << "\n";
@@ -679,7 +691,8 @@ void metEmulation(bool signalBool,                 // true = signal sample, fals
                   << ", soft coefficient " << towerScaleFactor << "\n";
 
     auto infile  = explicitInputPath.empty() ? makeInputFileName(signalBool, signalString, "/data/larsonma/GEPHadronicEventReconstruction/ntuples/", pileup) : explicitInputPath;
-    auto outfile = makeOutputMETFileName(maxTowersConsidered_, signalBool, signalString, useSKObjects, jetEtThreshold, towerEtThreshold, doJetTowerOverlapRemoval, met_output_dir_, useEtaSKObjects, towerScaleFactor, jetScaleFactor, pileup, useGEPJwoJ, jwojHardEtThreshold, jwojParams.blockSize);
+    auto outfile = makeOutputMETFileName(maxTowersConsidered_, signalBool, signalString, useSKObjects, jetEtThreshold, towerEtThreshold, doJetTowerOverlapRemoval, metOutputDir(useCalibratedWTAConeJets), useEtaSKObjects, towerScaleFactor, jetScaleFactor, pileup, useGEPJwoJ, jwojHardEtThreshold, jwojParams.blockSize);
+    outfile = applyMC23SampleTag(outfile, infile, metOutputDir(useCalibratedWTAConeJets), "N_Towers_");
     if (fileIndex >= 0) {
         size_t pos = outfile.rfind(".root");
         if (pos != std::string::npos)
@@ -688,10 +701,13 @@ void metEmulation(bool signalBool,                 // true = signal sample, fals
 
     std::cout << "infile:  " << infile  << "\n";
     std::cout << "outfile: " << outfile << "\n";
+    std::cout << "WTACone jet trees: " << wtaConeCellsTowersJetsTreeName("", useCalibratedWTAConeJets) << " (+ SK / EtaSK)\n";
 
     gSystem->RedirectOutput("debuglog_MET.log", "w");
     std::cout << "Calling event loop\n";
-    eventLoop(infile, outfile, useSKObjects, jetEtThreshold, towerEtThreshold, doJetTowerOverlapRemoval, useEtaSKObjects, towerScaleFactor, jetScaleFactor, useGEPJwoJ, jwojParams);
+    // Written as .part and renamed once complete, so a failed job leaves nothing hadd would pick up
+    eventLoop(infile, outfile + ".part", useSKObjects, jetEtThreshold, towerEtThreshold, doJetTowerOverlapRemoval, useEtaSKObjects, towerScaleFactor, jetScaleFactor, useGEPJwoJ, jwojParams, useCalibratedWTAConeJets);
+    if (gSystem->Rename((outfile + ".part").c_str(), outfile.c_str()) != 0) gSystem->Exit(1);
 }
 
 

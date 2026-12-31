@@ -58,14 +58,43 @@ inline unsigned int digitize_phi(double phi) {
 // For the makeInputFileName fallback the ntuple directory is switched as well,
 // PU140 ntuples living in the parallel ntuples_PU140 tree.
 inline std::string applyPileupTags(std::string path, unsigned int pileup) {
-    if (pileup != 140) return path;
-    auto replaceFirst = [&path](const std::string& from, const std::string& to) {
-        size_t pos = path.find(from);
-        if (pos != std::string::npos) path.replace(pos, from.size(), to);
-    };
-    replaceFirst("_r16130_", "_r16129_");
-    replaceFirst("/ntuples/", "/ntuples_PU140/");
-    return path;
+    if (pileup == 200) return path;
+    else if (pileup == 140){
+        auto replaceFirst = [&path](const std::string& from, const std::string& to) {
+            size_t pos = path.find(from);
+            if (pos != std::string::npos) path.replace(pos, from.size(), to);
+        };
+        replaceFirst("_r16130_", "_r16129_");
+        replaceFirst("/ntuples/", "/ntuples_PU140/");
+        return path;
+    }
+    else if (pileup == 0){
+        auto replaceFirst = [&path](const std::string& from, const std::string& to) {
+            size_t pos = path.find(from);
+            if (pos != std::string::npos) path.replace(pos, from.size(), to);
+        };
+        replaceFirst("_r16130_", "_r16128_");
+        replaceFirst("/ntuples/", "/ntuples_PU0/");
+        return path;
+    }
+    else return "";
+    
+}
+
+// mc23 ntuples carry their sample name (HERNTupler.C makeOutputFileNameMC23), so for those inputs the output is
+// <outputDir>mc23_13p6TeV_<process>_<tags>_<config>: the sample part comes from the input file, not from the
+// signalString table below, and new samples need no entry there. JZ<n> becomes JZ: the slices share one output
+// name and are told apart by _file<N>, as for mc21. firstConfigTag is where <config> starts in outputPath.
+// Inputs without an mc23 name leave outputPath as it is.
+inline std::string applyMC23SampleTag(const std::string& outputPath, const std::string& inputPath, const std::string& outputDir, const std::string& firstConfigTag) {
+    const size_t start  = inputPath.rfind("mc23_13p6TeV_");
+    const size_t end    = inputPath.rfind("DAOD_NTUPLE_GEP");
+    const size_t config = outputPath.rfind(firstConfigTag);
+    if (start == std::string::npos || end == std::string::npos || end < start || config == std::string::npos) return outputPath;
+    std::string sample = inputPath.substr(start, end - start);
+    const size_t jz = sample.find("_JZ");
+    if (jz != std::string::npos) sample.erase(jz + 3, 1);
+    return outputDir + sample + outputPath.substr(config);
 }
 
 // Returns input NTuple file name given parameters
@@ -87,6 +116,8 @@ std::string makeInputFileName(bool signalBool, std::string signalString,
         else if (signalString == "Zmumu") ss << inputRootFilePath << "Zmumu_v4/mc21_14TeV_Zmumu_e8557_s4422_r16130_DAOD_NTUPLE_GEP.root";
         else if (signalString == "VBF_H_ZZ4nu") ss << inputRootFilePath << "VBF_H_ZZ4nu_v4/mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_DAOD_NTUPLE_GEP.root";
         else if (signalString == "StauStauLLP_500_0_10ns") ss << inputRootFilePath << "StauStau_v4/mc21_14TeV_StauStauLLP_500_0_10ns_e8557_s4422_r16130_DAOD_NTUPLE_GEP.root";
+        else if (signalString == "SUEP_ggH_fullhad_125_3p00_3p00") ss << inputRootFilePath << "SUEPs_v4/mc21_14TeV_HtoSUEP_ggH_fullhad_125_3p00_3p00_e8582_s4422_r16130_DAOD_NTUPLE_GEP.root";
+        else if (signalString == "Zprime_ttbar_allhad_flatpT") ss << inputRootFilePath << "Zprime_ttbar_allhad_flatpT_v4/mc21_14TeV_flatpT_Zprime_tthad_e8557_s4422_r16130_DAOD_NTUPLE_GEP.root";
     } else {
         ss << inputRootFilePath << "mc21_14TeV_jj_JZ_e8557_s4422_r16130_DAOD_NTUPLE_GEP.root";
     }
@@ -615,6 +646,8 @@ std::string makeOutputMETFileName(unsigned int maxTowersProcessed,
         else if (signalString == "Zmumu")             ss << outputRootFilePath << "mc21_14TeV_Zmumu_e8557_s4422_r16130_";
         else if (signalString == "VBF_H_ZZ4nu")       ss << outputRootFilePath << "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_";
         else if (signalString == "StauStauLLP_500_0_10ns") ss << outputRootFilePath << "mc21_14TeV_StauStauLLP_500_0_10ns_e8557_s4422_r16130_";
+        else if (signalString == "SUEP_ggH_fullhad_125_3p00_3p00") ss << outputRootFilePath << "mc21_14TeV_HtoSUEP_ggH_fullhad_125_3p00_3p00_e8582_s4422_r16130_";
+        else if (signalString == "Zprime_ttbar_allhad_flatpT") ss << outputRootFilePath << "mc21_14TeV_flatpT_Zprime_tthad_e8557_s4422_r16130_";
     } else {
         ss << outputRootFilePath << "mc21_14TeV_jj_JZ_e8557_s4422_r16130_";
     }

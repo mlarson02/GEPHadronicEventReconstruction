@@ -16,6 +16,7 @@
 #include <vector>
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include "TF1.h"
 #include "TH1F.h"
 #include "TH2F.h"
@@ -65,12 +66,18 @@ struct FileInfo {
 };
 
 std::string getSampleTag(const std::string& path) {
-    std::regex re("mc21_14TeV_(.+?)_e[0-9]+");
+    std::regex re("(?:mc21_14TeV|mc23_13p6TeV)_(.+?)_e[0-9]+");
     std::smatch match;
     if (std::regex_search(path, match, re)) {
         return match[1];
     }
     return "";
+}
+
+// Center-of-mass energy [TeV] on the ATLAS label info line, from the campaign in an input path
+std::string sqrt_s_label_ = "14";
+void SetSqrtSFromPath(const std::string& path) {
+    sqrt_s_label_ = path.find("mc23_13p6TeV") != std::string::npos ? "13.6" : "14";
 }
 
 std::string getProductionMode(const std::string& path) {
@@ -1566,7 +1573,11 @@ struct TurnOnOpts {
     // to spare; the fit-to-space logic still overrides it, so a crowded legend cannot spill
     // over the curves. 1.0 = the layout every caller got before this knob existed.
     double legendScale = 1.0;
-    int    refIndex    = -1;      // -1 = auto: "gFEX JwoJ", then "gFEX", then the first curve
+    double legendMargin = 0.25;   // TLegend::SetMargin: marker-box share of each column (ROOT default)
+    // Opt-in: legend box inside the frame, clear of the tick marks, text sized to fill it from
+    // the labels' measured widths. Off = the fixed box and per-character estimate below.
+    bool   legendFit    = false;
+    int    refIndex    = -1;     // -1 = auto: "gFEX JwoJ", then "gFEX", then the first curve
     std::string xTitle;
     std::string yTitle = "Emulated Trigger Efficiency";
     std::string legendHeader;     // drawn top-right under the process label, NOT as a legend row
@@ -1739,17 +1750,70 @@ inline TCanvas* DrawTurnOnWithRatio(const std::vector<TurnOnCurve>& curves,
     return std::min(std::min(byWidth, byHeight), 0.024 * opts.legendScale);
   };
 
-  int nCols = opts.legendCols > 0 ? std::min(opts.legendCols, 2)
-                                  : (textSizeFor(2) > textSizeFor(1) ? 2 : 1);
-  const int nRows = (nEntries + nCols - 1) / nCols;
-  const double rowH  = std::min(rowHWant, (legY2 - plateau) / std::max(1, nRows));
-  const double legY1 = legY2 - rowH * nRows;
-  double textSize = textSizeFor(nCols);
-  if (textSize < 0.009) textSize = 0.009;   // past this it is unreadable anyway; let it clip
+  // ---- legendFit geometry ----
+  // Frame edges in pad NDC; the tick marks reach tickIn (x) / tickDown (y) into the frame.
+  const double frameL = gPad->GetLeftMargin(),   frameR = 1.0 - gPad->GetRightMargin();
+  // Top margin is still the style's here: DrawATLASLabel raises it to 0.14 afterwards (frame top 0.86).
+  const double frameB = gPad->GetBottomMargin(), frameT = 1.0 - std::max<double>(gPad->GetTopMargin(), 0.14);
+  const double tickIn   = drawn[0]->GetYaxis()->GetTickLength() * (frameR - frameL);
+  const double tickDown = drawn[0]->GetXaxis()->GetTickLength() * (frameT - frameB);
+  const double tickGap  = 0.004;
+  // Text size is relative to the pad's smaller pixel dimension; this converts it to NDC y.
+  const double padWpx = gPad->GetWw() * gPad->GetAbsWNDC();
+  const double padHpx = gPad->GetWh() * gPad->GetAbsHNDC();
+  const double sizeToY = std::min(padWpx, padHpx) / padHpx;
+  // Widest label's NDC width per unit text size, measured at a probe size.
+  double labelWPerSize = 0.0;
+  if (opts.legendFit) {
+    gPad->Update();   // real pad coordinates for the extent conversion
+    const double probeSize = 0.05;
+    TLatex probe; probe.SetTextFont(gStyle->GetLegendFont()); probe.SetTextSize(probeSize);
+    for (const auto& cv : in) {
+      probe.SetTitle(cv.label.c_str());
+      UInt_t w = 0, h = 0;
+      probe.GetBoundingBox(w, h);
+      labelWPerSize = std::max(labelWPerSize, (w / padWpx) / probeSize);
+    }
+  }
+  // TLegend draws the line sample from x1 + 0.15*margin (centre margin/2, half-length 0.35*margin);
+  // place x1 so that start clears the left ticks.
+  const double fitX2 = frameR - tickIn - tickGap;
+  auto fitX1 = [&](int cols) {
+    const double k = 0.15 * opts.legendMargin / cols;
+    return (frameL + tickIn + tickGap - k * fitX2) / (1.0 - k);
+  };
+  const double fitY2   = frameT - tickDown - tickGap;
+  const double fitPlat = frameB + (1.0 / opts.yMax) * (frameT - frameB);
+  auto fitTextSizeFor = [&](int cols) {
+    const int rows = (nEntries + cols - 1) / cols;
+    const double rowH   = (fitY2 - fitPlat) / std::max(1, rows);
+    const double colW   = (fitX2 - fitX1(cols)) / cols;
+    const double byWidth  = 0.95 * (1.0 - opts.legendMargin) * colW / labelWPerSize;
+    const double byHeight = 0.75 * rowH / sizeToY;
+    return std::min(std::min(byWidth, byHeight), 0.045);
+  };
+  const bool fit = opts.legendFit && labelWPerSize > 0.0;   // no measurement -> old layout
 
-  TLegend* leg = new TLegend(legX1, legY1, legX2, legY2);
+  int nCols = opts.legendCols > 0 ? std::min(opts.legendCols, 2)
+            : fit ? (fitTextSizeFor(2) > fitTextSizeFor(1) ? 2 : 1)
+                  : (textSizeFor(2) > textSizeFor(1) ? 2 : 1);
+  const int nRows = (nEntries + nCols - 1) / nCols;
+  const double rowH  = fit ? (fitY2 - fitPlat) / std::max(1, nRows)
+                           : std::min(rowHWant, (legY2 - plateau) / std::max(1, nRows));
+  double textSize = fit ? fitTextSizeFor(nCols) : textSizeFor(nCols);
+  if (textSize < 0.009) textSize = 0.009;   // past this it is unreadable anyway; let it clip
+  double boxX1 = legX1, boxX2 = legX2, boxY2 = legY2;
+  if (fit) {
+    boxX1 = fitX1(nCols); boxX2 = fitX2;
+    // Top row's text is centred in its row: raise the box by the row's slack above the glyphs.
+    boxY2 = fitY2 + std::max(0.0, 0.5 * rowH - 0.5 * textSize * sizeToY);
+  }
+  const double legY1 = boxY2 - rowH * nRows;
+
+  TLegend* leg = new TLegend(boxX1, legY1, boxX2, boxY2);
   leg->SetBorderSize(0); leg->SetFillStyle(0);
   leg->SetNColumns(nCols);
+  leg->SetMargin(opts.legendMargin);
   leg->SetTextSize(textSize);
   for (unsigned int i = 0; i < drawn.size(); ++i) leg->AddEntry(drawn[i], in[i].label.c_str(), "lp");
   leg->Draw();
@@ -3816,6 +3880,17 @@ struct BestPoint5_EtOnly {
   double bestEff_cat[5]  = {0,0,0,0,0};
   double bestEff_tot[5]  = {0,0,0,0,0};
   double bestRate_cat[5] = {0,0,0,0,0};
+  double plateauEt[2]    = {-1.0, -1.0};   // efficiency-plateau start in offline lead. / subl. LRJ E_T [GeV]; -1 = none or not computed
+};
+
+// One point of the 100%-efficiency frontier: cuts at this total rate with the lowest offline LRJ E_T above which every
+// selected signal event passes
+struct FullEffPoint5 {
+  double rate = 0.0;
+  double xEt  = -1.0;   // largest offline E_T among failing selected events; -1 = none fail
+  double eff  = 0.0;    // integrated efficiency, all signal events
+  double etCut[5]    = {0,0,0,0,0};
+  double rate_cat[5] = {0,0,0,0,0};
 };
 
 struct GlobalRateEffOut5_EtOnly {
@@ -3826,7 +3901,160 @@ struct GlobalRateEffOut5_EtOnly {
 
   // best points per rate target (indexed parallel to rateTargets vector)
   std::vector<BestPoint5_EtOnly> bestPoints;
+
+  // Per plateau metric (0 = offline lead. LRJ E_T, 1 = subl.), per rate target: the cuts with the lowest plateau start,
+  // ties to the higher efficiency. Empty without a PlateauScanInput
+  std::vector<BestPoint5_EtOnly> bestPlateauPoints[2];
+
+  // Per metric (0 = offline lead., 1 = subl. LRJ E_T): lowest 100%-efficiency E_T vs total rate, rate ascending and xEt
+  // strictly decreasing. Empty without a FullEffScanInput
+  std::vector<FullEffPoint5> fullEffFrontier[2];
+  // The same metric along the max-efficiency frontier (gRate_vsEff_combined points, rate ascending)
+  std::vector<FullEffPoint5> maxEffFullEt[2];
 };
+
+// ----------------------------------------------------------------------
+// Plateau metric for the E_T-only five-category scan: the offline LRJ E_T (metric 0: leading, 1: subleading) from which
+// the signal efficiency never drops below effMin. Offline bins are fineWidth wide, merged from the top down until each
+// holds >= minBinEvents signal events, so a sparse high-E_T bin cannot end the plateau on a fluctuation.
+// ----------------------------------------------------------------------
+struct PlateauScanInput {
+  double effMin    = 0.95;
+  double fineWidth = 10.0;
+  int    nB[2]     = {0, 0};          // merged offline bins per metric
+  std::vector<int>    fineToMerged[2];
+  std::vector<double> lo[2];          // merged-bin lower edges [GeV], ascending
+  std::vector<double> den[2];         // signal events per merged bin
+  std::vector<double> need[2];        // effMin x den
+  // [m][c], flat [thrBin * nB + b]: category-c events in merged bin b whose cut E_T passes threshold bin thrBin
+  // (1-based on the category's RateEffOut axis; row nThr + 1 is zero)
+  std::vector<double> cum[2][5];
+  const TAxis* thrAxis[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+
+  int bin(int m, double x) const {
+    if (x < 0.0 || nB[m] == 0) return -1;
+    const int f = std::min((int)fineToMerged[m].size() - 1, (int)(x / fineWidth));
+    return fineToMerged[m][f];
+  }
+  // Threshold bin of a cut, clamped to the axis as the category fills clamp E_T
+  int thrBin(int c, double cut) const {
+    const TAxis* ax = thrAxis[c];
+    const int j = ax->FindFixBin(cut + 1e-6 * (ax->GetXmax() - ax->GetXmin()));
+    return std::max(1, std::min(ax->GetNbins(), j));
+  }
+  // Lowest merged bin from which every bin passes; nB[m] = no plateau
+  template <typename RowSum>
+  int plateauBin(int m, RowSum sum) const {
+    int P = nB[m];
+    while (P > 0 && sum(P - 1) >= need[m][P - 1]) --P;
+    return P;
+  }
+  double plateauEt(int m, int P) const { return (P < nB[m]) ? lo[m][P] : -1.0; }
+};
+
+// cat[e]: category 0-4 (-1: none); cutEt[e]: the tagger E_T its category cuts on; offEt[m][e]: offline LRJ E_T (< 0: absent).
+// outs: the five category RateEffOuts, whose threshold axes the counts follow
+inline PlateauScanInput BuildPlateauScanInput(const std::vector<int>& cat, const std::vector<double>& cutEt,
+                                             const std::vector<double> offEt[2], const RateEffOut* const outs[5],
+                                             double effMin, double minBinEvents,
+                                             double fineWidth = 10.0, double fineMax = 2000.0)
+{
+  PlateauScanInput in;
+  in.effMin = effMin;
+  in.fineWidth = fineWidth;
+  for (int c = 0; c < 5; ++c) in.thrAxis[c] = outs[c]->hEff_vsThr->GetXaxis();
+  const int nFine = std::max(1, (int)std::lround(fineMax / fineWidth));
+  const size_t nEvt = cat.size();
+  for (int m = 0; m < 2; ++m) {
+    // Fine denominator, overflow folded into the last bin
+    std::vector<double> fine(nFine, 0.0);
+    for (size_t e = 0; e < nEvt; ++e)
+      if (offEt[m][e] >= 0.0) fine[std::min(nFine - 1, (int)(offEt[m][e] / fineWidth))] += 1.0;
+    // Merge from the top; a bottom remainder below minBinEvents joins the lowest merged bin
+    std::vector<int> fromTop(nFine, 0);
+    std::vector<double> loTop, denTop;
+    double acc = 0.0;
+    for (int f = nFine - 1; f >= 0; --f) {
+      acc += fine[f];
+      fromTop[f] = (int)loTop.size();
+      if (acc >= minBinEvents) { loTop.push_back(f * fineWidth); denTop.push_back(acc); acc = 0.0; }
+    }
+    if (loTop.empty()) { if (acc <= 0.0) continue; loTop.push_back(0.0); denTop.push_back(acc); }
+    else if (fromTop[0] == (int)loTop.size()) {   // remainder at the bottom
+      for (int f = 0; f < nFine && fromTop[f] == (int)loTop.size(); ++f) fromTop[f] = (int)loTop.size() - 1;
+      loTop.back() = 0.0; denTop.back() += acc;
+    }
+    const int nB = (int)loTop.size();
+    in.nB[m] = nB;
+    in.fineToMerged[m].resize(nFine);
+    for (int f = 0; f < nFine; ++f) in.fineToMerged[m][f] = nB - 1 - fromTop[f];
+    in.lo[m].assign(loTop.rbegin(), loTop.rend());
+    in.den[m].assign(denTop.rbegin(), denTop.rend());
+    in.need[m].resize(nB);
+    for (int b = 0; b < nB; ++b) in.need[m][b] = effMin * in.den[m][b];
+    // Pass counts per category and threshold bin, cumulative from the top threshold down
+    for (int c = 0; c < 5; ++c) in.cum[m][c].assign((size_t)(in.thrAxis[c]->GetNbins() + 2) * nB, 0.0);
+    for (size_t e = 0; e < nEvt; ++e) {
+      const int c = cat[e], b = in.bin(m, offEt[m][e]);
+      if (c < 0 || c > 4 || b < 0) continue;
+      const TAxis* ax = in.thrAxis[c];   // E_T past the axis clamps to the last bin, as the category fills
+      const int j = std::max(1, std::min(ax->GetNbins(), ax->FindFixBin(cutEt[e])));
+      in.cum[m][c][(size_t)j * nB + b] += 1.0;
+    }
+    for (int c = 0; c < 5; ++c)
+      for (int j = in.thrAxis[c]->GetNbins(); j >= 1; --j)
+        for (int b = 0; b < nB; ++b) in.cum[m][c][(size_t)j * nB + b] += in.cum[m][c][(size_t)(j + 1) * nB + b];
+  }
+  return in;
+}
+
+// 100%-efficiency metric for the five-category scan: the offline LRJ E_T (metric 0: leading, 1: subleading) above which
+// every selected signal event passes = the largest offline E_T among failing selected events
+struct FullEffScanInput {
+  double floorEt[2] = {-1.0, -1.0};   // selected events in no category: always fail
+  // [m][c][thrBin]: largest offline E_T among selected category-c events failing threshold bin thrBin (1-based on the
+  // category's RateEffOut axis; nThr + 1 = category off, all fail); -1 = none
+  std::vector<double> maxFail[2][5];
+  const TAxis* thrAxis[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+
+  int thrBin(int c, double cut) const {   // as PlateauScanInput::thrBin
+    const TAxis* ax = thrAxis[c];
+    const int j = ax->FindFixBin(cut + 1e-6 * (ax->GetXmax() - ax->GetXmin()));
+    return std::max(1, std::min(ax->GetNbins(), j));
+  }
+  double xEt(int m, int c, double cut, bool on) const {
+    return maxFail[m][c][on ? thrBin(c, cut) : thrAxis[c]->GetNbins() + 1];
+  }
+};
+
+// sel[e]: the event enters the metric (offline mass cuts); offEt[m][e] < 0: absent. Otherwise as BuildPlateauScanInput
+inline FullEffScanInput BuildFullEffScanInput(const std::vector<int>& cat, const std::vector<double>& cutEt,
+                                             const std::vector<double> offEt[2], const std::vector<char>& sel,
+                                             const RateEffOut* const outs[5])
+{
+  FullEffScanInput in;
+  for (int c = 0; c < 5; ++c) in.thrAxis[c] = outs[c]->hEff_vsThr->GetXaxis();
+  for (int m = 0; m < 2; ++m) {
+    std::vector<double> top[5];   // largest offline E_T per event threshold bin
+    for (int c = 0; c < 5; ++c) top[c].assign(in.thrAxis[c]->GetNbins() + 2, -1.0);
+    for (size_t e = 0; e < cat.size(); ++e) {
+      const double x = offEt[m][e];
+      if (!sel[e] || x < 0.0) continue;
+      const int c = cat[e];
+      if (c < 0 || c > 4) { in.floorEt[m] = std::max(in.floorEt[m], x); continue; }
+      const TAxis* ax = in.thrAxis[c];   // clamped as the category fills
+      const int j = std::max(1, std::min(ax->GetNbins(), ax->FindFixBin(cutEt[e])));
+      top[c][j] = std::max(top[c][j], x);
+    }
+    // An event in bin j fails every threshold bin above j
+    for (int c = 0; c < 5; ++c) {
+      const int n = in.thrAxis[c]->GetNbins();
+      in.maxFail[m][c].assign(n + 2, -1.0);
+      for (int k = 1; k <= n + 1; ++k) in.maxFail[m][c][k] = std::max(in.maxFail[m][c][k - 1], top[c][k - 1]);
+    }
+  }
+  return in;
+}
 
 // Pareto update: keep only points that are not dominated
 // Dominated meaning: (eff <= other.eff AND rate >= other.rate) with at least one strict.
@@ -3889,9 +4117,12 @@ GlobalRateEffOut5_EtOnly MakeCombinedRateVsEff_AllFive_EtOnly(
     TH1* sigCat3,
     TH1* sigCat4,
     double maxRateHzDraw,
-    const std::vector<double>& rateTargets)
+    const std::vector<double>& rateTargets,
+    const PlateauScanInput* plateau = nullptr,   // non-null: also find the lowest-plateau cuts per target, same pass
+    const FullEffScanInput* fullEff = nullptr)   // non-null: also the lowest 100%-efficiency E_T vs rate, same pass
 {
   const double minRateHz = 10.0;
+  const auto tScanStart = std::chrono::steady_clock::now();
 
   // Null checks (signal hists only used for fractions)
   if (!sigCat0 || !sigCat1 || !sigCat2 || !sigCat3 || !sigCat4) {
@@ -3988,65 +4219,172 @@ GlobalRateEffOut5_EtOnly MakeCombinedRateVsEff_AllFive_EtOnly(
   ensure_nonempty(front4,4);
 
   // --- (2) Enumerate combinations over filtered frontier points -------------
-  std::vector<GlobalPoint1D> globalFrontier;
+  // One pass serves both optimizations:
+  //   integrated efficiency: the (rate, eff) Pareto frontier, kept as a staircase (rate ascending, eff strictly
+  //     increasing) in a std::map. The dominance test is one O(log F) lookup, where UpdateGlobalFrontier1D scanned the
+  //     whole frontier and re-sorted it on every insert. Same frontier; an exact duplicate point is kept once.
+  //   plateau (with a PlateauScanInput): per metric and rate target, the cuts with the lowest plateau start, ties to the
+  //     higher efficiency, then the lower rate. A combination is first tested on the bin the current best starts at
+  //     (the likeliest to fail), so most are rejected after five additions.
+  const std::vector<Cat1DPoint>* fronts[5] = {&front0, &front1, &front2, &front3, &front4};
+  std::vector<double> effW[5];   // eff_cat x frac, summed in category order as before
+  for (int c = 0; c < 5; ++c)
+    for (const auto& p : *fronts[c]) effW[c].push_back(p.eff_cat * frac[c]);
 
-  for (const auto& p0 : front0) {
-    const double rate0 = p0.rate_cat;
-    const double eff0  = p0.eff_cat;
-    const double err0  = p0.err_cat;
-    const double cut0  = p0.thrEt;
+  const bool doPl = plateau && (plateau->nB[0] > 0 || plateau->nB[1] > 0);
+  std::vector<double> zeroRow[2];
+  std::vector<const double*> rows[2][5];   // per frontier point: its passing counts per offline bin
+  if (doPl) {
+    for (int m = 0; m < 2; ++m) {
+      const int nB = plateau->nB[m];
+      zeroRow[m].assign(std::max(1, nB), 0.0);
+      for (int c = 0; c < 5; ++c)
+        for (const auto& p : *fronts[c])   // dummy points (rate 0) contribute nothing
+          rows[m][c].push_back((nB > 0 && p.rate_cat > 0.0)
+                               ? plateau->cum[m][c].data() + (size_t)plateau->thrBin(c, p.thrEt) * nB
+                               : zeroRow[m].data());
+    }
+  }
+  const size_t nTg = rateTargets.size();
+  double maxTarget = 0.0;
+  for (double r : rateTargets) maxTarget = std::max(maxTarget, r);
+  std::vector<int> plBin[2];              // best plateau bin per target; nB = none yet
+  std::vector<GlobalPoint1D> plGp[2];
+  for (int m = 0; m < 2; ++m) {
+    plBin[m].assign(nTg, doPl ? plateau->nB[m] : 0);
+    plGp[m].resize(nTg);
+  }
 
-    for (const auto& p1 : front1) {
+  size_t idx[5];
+  auto makeGP = [&](double eff, double rate, double err) {
+    GlobalPoint1D gp;
+    gp.eff = eff; gp.rate = rate; gp.rateErr = err;
+    for (int c = 0; c < 5; ++c) {
+      const Cat1DPoint& p = (*fronts[c])[idx[c]];
+      gp.eff_cat[c]  = p.eff_cat;
+      gp.eff_tot[c]  = p.eff_cat * frac[c];
+      gp.rate_cat[c] = p.rate_cat;
+      gp.etCut[c]    = p.thrEt;
+    }
+    return gp;
+  };
+
+  // 100% efficiency: per frontier point, its largest failing offline E_T (dummy points: category off); per metric a
+  // staircase of the lowest E_T vs rate (rate ascending, xEt strictly decreasing)
+  const bool doFE = fullEff != nullptr;
+  std::vector<double> feX[2][5];
+  std::map<double, FullEffPoint5> feStair[2];
+  if (doFE)
+    for (int m = 0; m < 2; ++m)
+      for (int c = 0; c < 5; ++c)
+        for (const auto& p : *fronts[c]) feX[m][c].push_back(fullEff->xEt(m, c, p.thrEt, p.rate_cat > 0.0));
+  auto makeFE = [&](double x, double eff, double rate) {
+    FullEffPoint5 fp;
+    fp.rate = rate; fp.xEt = x; fp.eff = eff;
+    for (int c = 0; c < 5; ++c) {
+      const Cat1DPoint& p = (*fronts[c])[idx[c]];
+      fp.etCut[c] = p.thrEt; fp.rate_cat[c] = p.rate_cat;
+    }
+    return fp;
+  };
+
+  std::map<double, GlobalPoint1D> stair;
+  long long nComb = 0;
+  for (idx[0] = 0; idx[0] < front0.size(); ++idx[0]) {
+    const double rate0 = front0[idx[0]].rate_cat, err0 = front0[idx[0]].err_cat, s0 = effW[0][idx[0]];
+
+    for (idx[1] = 0; idx[1] < front1.size(); ++idx[1]) {
+      const Cat1DPoint& p1 = front1[idx[1]];
       const double rate01 = rate0 + p1.rate_cat;
       if (rate01 > maxRateHzDraw) break; // assumes front1 sorted by rate asc
-      const double err01 = std::sqrt(err0*err0 + p1.err_cat*p1.err_cat);
+      const double err01 = std::sqrt(err0*err0 + p1.err_cat*p1.err_cat), s01 = s0 + effW[1][idx[1]];
 
-      for (const auto& p2 : front2) {
+      for (idx[2] = 0; idx[2] < front2.size(); ++idx[2]) {
+        const Cat1DPoint& p2 = front2[idx[2]];
         const double rate012 = rate01 + p2.rate_cat;
         if (rate012 > maxRateHzDraw) break;
-        const double err012 = std::sqrt(err01*err01 + p2.err_cat*p2.err_cat);
+        const double err012 = std::sqrt(err01*err01 + p2.err_cat*p2.err_cat), s012 = s01 + effW[2][idx[2]];
 
-        for (const auto& p3 : front3) {
+        for (idx[3] = 0; idx[3] < front3.size(); ++idx[3]) {
+          const Cat1DPoint& p3 = front3[idx[3]];
           const double rate0123 = rate012 + p3.rate_cat;
           if (rate0123 > maxRateHzDraw) break;
-          const double err0123 = std::sqrt(err012*err012 + p3.err_cat*p3.err_cat);
+          const double err0123 = std::sqrt(err012*err012 + p3.err_cat*p3.err_cat), s0123 = s012 + effW[3][idx[3]];
 
-          for (const auto& p4 : front4) {
+          for (idx[4] = 0; idx[4] < front4.size(); ++idx[4]) {
+            const Cat1DPoint& p4 = front4[idx[4]];
             const double rateTot = rate0123 + p4.rate_cat;
             if (rateTot > maxRateHzDraw) break;
-            const double errTot  = std::sqrt(err0123*err0123 + p4.err_cat*p4.err_cat);
+            const double effTot = s0123 + effW[4][idx[4]];
+            ++nComb;
 
-            const double eff_cat[5]  = {eff0, p1.eff_cat,  p2.eff_cat,  p3.eff_cat,  p4.eff_cat};
-            const double rate_cat[5] = {rate0,p1.rate_cat, p2.rate_cat, p3.rate_cat, p4.rate_cat};
-            const double cut[5]      = {cut0,p1.thrEt,     p2.thrEt,     p3.thrEt,     p4.thrEt};
-
-            double eff_tot[5] = {0,0,0,0,0};
-            double effTot = 0.0;
-            for (int c = 0; c < 5; ++c) {
-              eff_tot[c] = eff_cat[c] * frac[c];
-              effTot += eff_tot[c];
+            // Integrated efficiency: dominated iff the frontier point at the largest rate <= rateTot is at least as efficient
+            auto up = stair.upper_bound(rateTot);
+            if (up == stair.begin() || std::prev(up)->second.eff < effTot) {
+              auto pos = stair.lower_bound(rateTot);
+              while (pos != stair.end() && pos->second.eff <= effTot) pos = stair.erase(pos);
+              stair.emplace_hint(pos, rateTot, makeGP(effTot, rateTot, std::sqrt(err0123*err0123 + p4.err_cat*p4.err_cat)));
             }
 
-            GlobalPoint1D gp;
-            gp.eff = effTot;
-            gp.rate = rateTot;
-            gp.rateErr = errTot;
-            for (int c = 0; c < 5; ++c) {
-              gp.eff_cat[c]  = eff_cat[c];
-              gp.eff_tot[c]  = eff_tot[c];
-              gp.rate_cat[c] = rate_cat[c];
-              gp.etCut[c]    = cut[c];
-            }
+            // 100% efficiency: dominated iff the staircase point at the largest rate <= rateTot is at least as low
+            if (doFE)
+              for (int m = 0; m < 2; ++m) {
+                const double x = std::max({fullEff->floorEt[m], feX[m][0][idx[0]], feX[m][1][idx[1]],
+                                           feX[m][2][idx[2]], feX[m][3][idx[3]], feX[m][4][idx[4]]});
+                auto& st = feStair[m];
+                auto upF = st.upper_bound(rateTot);
+                if (upF != st.begin() && std::prev(upF)->second.xEt <= x) continue;
+                auto posF = st.lower_bound(rateTot);
+                while (posF != st.end() && posF->second.xEt >= x) posF = st.erase(posF);
+                st.emplace_hint(posF, rateTot, makeFE(x, effTot, rateTot));
+              }
 
-            UpdateGlobalFrontier1D(globalFrontier, gp);
+            if (!doPl || rateTot > maxTarget) continue;
+            for (int m = 0; m < 2; ++m) {
+              const int nB = plateau->nB[m];
+              if (nB == 0) continue;
+              // Loosest requirement among the targets this rate fits: plateau <= Pneed
+              int Pneed = -1;
+              for (size_t t = 0; t < nTg; ++t) if (rateTot <= rateTargets[t]) Pneed = std::max(Pneed, plBin[m][t]);
+              if (Pneed < 0) continue;
+              const double* r0 = rows[m][0][idx[0]];
+              const double* r1 = rows[m][1][idx[1]];
+              const double* r2 = rows[m][2][idx[2]];
+              const double* r3 = rows[m][3][idx[3]];
+              const double* r4 = rows[m][4][idx[4]];
+              const double* need = plateau->need[m].data();
+              bool ok = true;
+              for (int b = Pneed; b < nB && ok; ++b) ok = (r0[b] + r1[b] + r2[b] + r3[b] + r4[b] >= need[b]);
+              if (!ok) continue;
+              int P = Pneed;
+              while (P > 0 && r0[P-1] + r1[P-1] + r2[P-1] + r3[P-1] + r4[P-1] >= need[P-1]) --P;
+              if (P >= nB) continue;   // top bin below effMin: no plateau
+              for (size_t t = 0; t < nTg; ++t) {
+                if (rateTot > rateTargets[t]) continue;
+                const GlobalPoint1D& cur = plGp[m][t];
+                const bool better = plBin[m][t] >= nB || P < plBin[m][t] ||
+                                    (P == plBin[m][t] && (effTot > cur.eff || (effTot == cur.eff && rateTot < cur.rate)));
+                if (better) {
+                  plBin[m][t] = P;
+                  plGp[m][t]  = makeGP(effTot, rateTot, std::sqrt(err0123*err0123 + p4.err_cat*p4.err_cat));
+                }
+              }
+            }
           }
         }
       }
     }
   }
 
+  std::vector<GlobalPoint1D> globalFrontier;   // rate ascending, as the old sorted frontier
+  globalFrontier.reserve(stair.size());
+  for (const auto& kv : stair) globalFrontier.push_back(kv.second);
+
   std::cout << "[MakeCombinedRateVsEff_AllFive_EtOnly] global frontier size: "
             << globalFrontier.size() << "\n";
+  std::cout << "[MakeCombinedRateVsEff_AllFive_EtOnly] " << nComb << " combinations in "
+            << std::chrono::duration<double>(std::chrono::steady_clock::now() - tScanStart).count() << " s"
+            << (doPl ? " (with the plateau search)" : "") << (doFE ? " (with the 100% eff. frontier)" : "") << "\n";
 
   // --- (3) Make graph + pick best point ------------------------------------
   auto* gCombined = new TGraphErrors(globalFrontier.size());
@@ -4059,6 +4397,19 @@ GlobalRateEffOut5_EtOnly MakeCombinedRateVsEff_AllFive_EtOnly(
   out.gRate_vsEff_combined = gCombined;
 
   for (int c = 0; c < 5; ++c) out.fractionEventsPerCat[c] = frac[c];
+  for (int m = 0; m < 2; ++m)
+    for (const auto& kv : feStair[m]) out.fullEffFrontier[m].push_back(kv.second);
+  if (doFE)
+    for (int m = 0; m < 2; ++m)
+      for (const auto& gp : globalFrontier) {
+        FullEffPoint5 fp;
+        fp.rate = gp.rate; fp.eff = gp.eff; fp.xEt = fullEff->floorEt[m];
+        for (int c = 0; c < 5; ++c) {
+          fp.etCut[c] = gp.etCut[c]; fp.rate_cat[c] = gp.rate_cat[c];
+          fp.xEt = std::max(fp.xEt, fullEff->xEt(m, c, gp.etCut[c], gp.rate_cat[c] > 0.0));
+        }
+        out.maxEffFullEt[m].push_back(fp);
+      }
 
   out.bestPoints.resize(rateTargets.size());
 
@@ -4078,6 +4429,35 @@ GlobalRateEffOut5_EtOnly MakeCombinedRateVsEff_AllFive_EtOnly(
           out.bestPoints[t].bestEff_tot[c]  = gp.eff_tot[c];
           out.bestPoints[t].bestRate_cat[c] = gp.rate_cat[c];
         }
+      }
+    }
+  }
+
+  if (doPl) {
+    // Plateau start of a cut set per metric; categories with zero rate (the dummy points) are off
+    auto plateauOf = [&](int m, const double cut[5], const double rate_cat[5]) -> double {
+      const int nB = plateau->nB[m];
+      if (nB == 0) return -1.0;
+      const double* r[5];
+      for (int c = 0; c < 5; ++c)
+        r[c] = (rate_cat[c] > 0.0) ? plateau->cum[m][c].data() + (size_t)plateau->thrBin(c, cut[c]) * nB : zeroRow[m].data();
+      return plateau->plateauEt(m, plateau->plateauBin(m, [&](int b) { return r[0][b] + r[1][b] + r[2][b] + r[3][b] + r[4][b]; }));
+    };
+    for (auto& bp : out.bestPoints)
+      if (bp.bestEff > 0.0 || bp.bestRate > 0.0)
+        for (int m = 0; m < 2; ++m) bp.plateauEt[m] = plateauOf(m, bp.bestEtCut, bp.bestRate_cat);
+    for (int m = 0; m < 2; ++m) {
+      out.bestPlateauPoints[m].resize(nTg);
+      for (size_t t = 0; t < nTg; ++t) {
+        if (plBin[m][t] >= plateau->nB[m]) continue;   // no cuts reach effMin at this rate
+        const GlobalPoint1D& gp = plGp[m][t];
+        BestPoint5_EtOnly& bp = out.bestPlateauPoints[m][t];
+        bp.bestEff = gp.eff; bp.bestRate = gp.rate;
+        for (int c = 0; c < 5; ++c) {
+          bp.bestEtCut[c] = gp.etCut[c]; bp.bestEff_cat[c] = gp.eff_cat[c];
+          bp.bestEff_tot[c] = gp.eff_tot[c]; bp.bestRate_cat[c] = gp.rate_cat[c];
+        }
+        for (int mm = 0; mm < 2; ++mm) bp.plateauEt[mm] = plateauOf(mm, bp.bestEtCut, bp.bestRate_cat);
       }
     }
   }
@@ -5300,3 +5680,46 @@ void mySmallText(Double_t x, Double_t y, Color_t color, char* text) {
 }
 
 //#include "../algorithm/constants.h"
+
+// Per-JZ-slice rescale of the stored background eventWeights so each slice is normalized to the
+// sum of mcEventWeight over every event actually in the inputs (HERNTupler writes all events, HSTP
+// failures included): w = eventWeights[0] * factor[sampleJZSlice]. factor = HERNTupler's per-slice
+// sumOfWeightsForSample / that sum, so it is exact whatever constant HERNTupler divided by.
+// Call before the caller binds its own branch addresses: it resets them on the tree.
+inline std::array<double, 10> backgroundWeightRescaleByJZSlice(TTree* eventInfoTree) {
+    std::array<double, 10> factor;
+    factor.fill(1.0);
+    if (!eventInfoTree) return factor;
+    std::array<double, 10> sumMcWeight{}, storedSumOfWeights{};
+    int jz = -1;
+    double storedSoW = 0.0;
+    std::vector<double>* mcWeight = nullptr;
+    eventInfoTree->SetBranchStatus("*", 0);
+    for (const char* b : {"sampleJZSlice", "sumOfWeightsForSample", "mcEventWeight"}) eventInfoTree->SetBranchStatus(b, 1);
+    eventInfoTree->SetBranchAddress("sampleJZSlice", &jz);
+    eventInfoTree->SetBranchAddress("sumOfWeightsForSample", &storedSoW);
+    eventInfoTree->SetBranchAddress("mcEventWeight", &mcWeight);
+    const Long64_t n = eventInfoTree->GetEntries();
+    for (Long64_t i = 0; i < n; ++i) {
+        eventInfoTree->GetEntry(i);
+        if (jz < 0 || jz >= 10 || !mcWeight || mcWeight->empty()) continue;
+        sumMcWeight[jz] += mcWeight->at(0);
+        storedSumOfWeights[jz] = storedSoW;
+    }
+    eventInfoTree->ResetBranchAddresses();
+    eventInfoTree->SetBranchStatus("*", 1);
+    delete mcWeight;
+    std::cout << "[norm] background sum of mcEventWeight per JZ slice (all events) and weight rescale:\n";
+    for (int s = 0; s < 10; ++s) {
+        if (sumMcWeight[s] != 0.0) factor[s] = storedSumOfWeights[s] / sumMcWeight[s];
+        if (sumMcWeight[s] != 0.0)
+            std::cout << "  JZ" << s << ": sum = " << sumMcWeight[s] << ", stored = " << storedSumOfWeights[s]
+                      << ", factor = " << factor[s] << "\n";
+    }
+    return factor;
+}
+
+// Stored background weight times its slice's rescale (unchanged outside JZ0-JZ9)
+inline double rescaledBackgroundWeight(double storedWeight, const std::array<double, 10>& factor, int jzSlice) {
+    return (jzSlice >= 0 && jzSlice < 10) ? storedWeight * factor[jzSlice] : storedWeight;
+}

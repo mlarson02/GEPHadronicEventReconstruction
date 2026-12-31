@@ -21,6 +21,9 @@
 #                             towerScaleFactor — not separate arguments.)
 #   ${15} jwojBlockSize      (side of the JwoJ tower block, in towers: 1 or 2. Default 1.
 #                             Only sizes that tile the 64x98 tower grid exactly are accepted.)
+#   ${16} calibratedWTAConeJets (true or false; false = the uncalibrated WTACone jet trees, written to
+#                             metEmulation.cc metOutputDir(false) — submit_met_emulation.py --uncalib.
+#                             Default true.)
 #
 # Ordering: when $8 is a `;`-separated list, the wrapper hadds the inputs in
 # the EXACT order given. The submit script provides them in sorted-fidx order,
@@ -42,6 +45,7 @@ PILEUP="${12:-200}"
 USEJWOJ="${13:-false}"
 JWOJHARDET="${14:-10.0}"
 JWOJBLOCK="${15:-1}"
+CALIB="${16:-true}"
 
 echo "=== MET Emulation Condor job ==="
 echo "  signal=$SIGNAL  signalString=$SIGSTR  puSup=$PUSUP  etaSK=$ETASK  pileup=$PILEUP"
@@ -49,11 +53,16 @@ echo "  jetEtThreshold=$JETET  doJetTowerOR=$JTOR  towerEtThreshold=$TOWERET"
 echo "  inputFile=$INFILE  fileIndex=$FIDX"
 echo "  towerScaleFactor=$TWRSF  jetScaleFactor=$JETSF"
 echo "  useGEPJwoJ=$USEJWOJ  jwojHardEtThreshold=$JWOJHARDET  jwojBlockSize=$JWOJBLOCK"
+echo "  calibratedWTAConeJets=$CALIB"
 echo ""
 
 # --- ATLAS/ROOT environment setup ---
 export ATLAS_LOCAL_ROOT_BASE=/cvmfs/atlas.cern.ch/repo/ATLASLocalRootBase
 export ALRB_localConfigDir=$HOME/localConfig
+# Grid proxy, for inputs read over XRootD (mc23)
+if [ -f "$HOME/x509proxy" ]; then
+    export X509_USER_PROXY=$HOME/x509proxy
+fi
 source ${ATLAS_LOCAL_ROOT_BASE}/user/atlasLocalSetup.sh --quiet
 asetup AnalysisBase,25.2.29
 
@@ -87,8 +96,9 @@ if [[ $NUM_INPUTS -le 1 ]]; then
     # Single-input case — identical to pre-batching behavior.
     EMU_INPUT="${INPUT_LIST[0]}"
 else
-    # Multi-input case — hadd locally on worker scratch, preserving order.
-    EMU_INPUT="$JOBDIR/chunk_merged_input.root"
+    # Multi-input case — hadd locally on worker scratch, preserving order. Named after the first
+    # input, since mc23 outputs take their sample name from the input file name.
+    EMU_INPUT="$JOBDIR/chunk_$(basename "${INPUT_LIST[0]}")"
     echo "Merging $NUM_INPUTS inputs into $EMU_INPUT (preserving listed order)"
     hadd -f "$EMU_INPUT" "${INPUT_LIST[@]}"
     echo "Merged input ready ($(du -h "$EMU_INPUT" | cut -f1))"
@@ -96,6 +106,11 @@ fi
 
 # --- Run emulation ---
 echo "Running emulation in: $JOBDIR"
-root -l -b -q "metEmulation.cc+(${SIGNAL}, ${PUSUP}, \"${SIGSTR}\", ${JETET}, ${JTOR}, ${TOWERET}, ${ETASK}, \"${EMU_INPUT}\", ${FIDX}, ${TWRSF}, ${JETSF}, ${PILEUP}, ${USEJWOJ}, ${JWOJHARDET}, ${JWOJBLOCK})"
+root -l -b -q "metEmulation.cc+(${SIGNAL}, ${PUSUP}, \"${SIGSTR}\", ${JETET}, ${JTOR}, ${TOWERET}, ${ETASK}, \"${EMU_INPUT}\", ${FIDX}, ${TWRSF}, ${JETSF}, ${PILEUP}, ${USEJWOJ}, ${JWOJHARDET}, ${JWOJBLOCK}, ${CALIB})" || {
+    rc=$?   # the reason is in the redirected log, which is deleted with the job directory
+    echo "[error] metEmulation failed (exit $rc); end of debuglog_MET.log:" >&2
+    tail -n 20 debuglog_MET.log >&2 || true
+    exit $rc
+}
 
 echo "=== Job complete ==="

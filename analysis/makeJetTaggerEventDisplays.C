@@ -1,5 +1,8 @@
 #include "analysisHelperFunctions.h"
 #include "chainSource.h"
+#include "mc23Samples.h"   // use_mc23_: run the mc21 names below on the mc23 samples
+
+int display_pileup_ = 200;   // info line, set per call from the ntuple path
 
 // Draw the ATLAS "Work in progress" label (plus beam-energy / pileup and physics
 // process info) in a white strip ABOVE the plot frame on the currently active canvas.
@@ -32,15 +35,22 @@ void DrawATLASLabel(double x = 0.20, double /*y*/ = 0.88, const char* status = "
     p.DrawLatex(x + 0.13, yAtlas, status);
     TLatex e; e.SetNDC(); e.SetTextFont(42); e.SetTextColor(kBlack); e.SetTextSize(0.035);
     // #LT / #GT are TLatex's angle brackets; plain "<PU>" renders less-than/greater-than glyphs.
-    e.DrawLatex(x, yInfo, "#sqrt{s} = 14 TeV, #LTPU#GT = 200");
+    e.DrawLatex(x, yInfo, Form("#sqrt{s} = %s TeV, #LTPU#GT = %d", sqrt_s_label_.c_str(), display_pileup_));
     if (processLabel && processLabel[0] != '\0') {
         TLatex pr; pr.SetNDC(); pr.SetTextFont(42); pr.SetTextColor(kBlack); pr.SetTextSize(0.035);
         pr.DrawLatex(0.70, yAtlas, processLabel);
     }
 }
+// Three-argument form declared in analysisHelperFunctions.h for its shared plotting code
+void DrawATLASLabel(double x, double y, const char* status) { DrawATLASLabel(x, y, status, ""); }
 
 void callMakeEventDisplays(std::string jetTaggerInputFile, std::string herInputFile, unsigned int desiredJZSlice, bool signalBool, std::string signalString, std::string subjetType, bool skBool){
     SetPlotStyle();
+    const auto inputs = mc23FilePair({herInputFile, jetTaggerInputFile});   // mc23 counterparts if use_mc23_
+    herInputFile       = inputs.first;
+    jetTaggerInputFile = inputs.second;
+    SetSqrtSFromPath(herInputFile);
+    display_pileup_ = herInputFile.find("PU140") != std::string::npos ? 140 : 200;
 
     auto fileInfo = ParseFileName(jetTaggerInputFile);
     std::string inputObjectType = fileInfo.inputObjectType;
@@ -62,6 +72,7 @@ void callMakeEventDisplays(std::string jetTaggerInputFile, std::string herInputF
     std::vector<std::string > algorithmConfigurations;
     std::string key = "16130_";
     size_t pos = jetTaggerInputFile.find(key);
+    if (pos == std::string::npos) { key = "_s4680_"; pos = jetTaggerInputFile.find(key); }   // mc23: the r-tag stays in the directory name
 
     if (pos != std::string::npos) {
         size_t start = pos + key.length();
@@ -252,20 +263,40 @@ void callMakeEventDisplays(std::string jetTaggerInputFile, std::string herInputF
     TTree* gepWTAConeCellsTowersSKJetsTree = (TTree*)herFile->Get("gepWTAConeCellsTowersSKJetsTree");
     TTree* gepLeadingWTAConeCellsTowersSKJetsTree = (TTree*)herFile->Get("gepLeadingWTAConeCellsTowersSKJetsTree");
     TTree* gepSubleadingWTAConeCellsTowersSKJetsTree = (TTree*)herFile->Get("gepSubleadingWTAConeCellsTowersSKJetsTree");
-    TTree* gFexSRJTree = (TTree*)herFile->Get("gFexSRJTree");
-    TTree* gFexLeadingSRJTree = (TTree*)herFile->Get("gFexLeadingSRJTree");
-    TTree* gFexSubleadingSRJTree = (TTree*)herFile->Get("gFexSubleadingSRJTree");
-    TTree* gFexLRJTree = (TTree*)herFile->Get("gFexLRJTree");
-    TTree* gFexLeadingLRJTree = (TTree*)herFile->Get("gFexLeadingLRJTree");
-    TTree* gFexSubleadingLRJTree = (TTree*)herFile->Get("gFexSubleadingLRJTree");
+    // EtaSK configurations: the SK tower / cone pointers read the EtaSK trees (calibrated cones for a calibrated-jet
+    // production), so the skBool displays show what the emulation used
+    if (jetTaggerInputFile.find("_EtaSK_") != std::string::npos) {
+        const std::string coneSuffix = (jetTaggerInputFile.find("CalibJets") != std::string::npos) ? "CalibJetsTree" : "JetsTree";
+        gepCellsTowersSKTree                      = (TTree*)herFile->Get("gepCellsTowersEtaSKTree");
+        gepWTAConeCellsTowersSKJetsTree           = (TTree*)herFile->Get(("gepWTAConeCellsTowersEtaSK" + coneSuffix).c_str());
+        gepLeadingWTAConeCellsTowersSKJetsTree    = (TTree*)herFile->Get(("gepLeadingWTAConeCellsTowersEtaSK" + coneSuffix).c_str());
+        gepSubleadingWTAConeCellsTowersSKJetsTree = (TTree*)herFile->Get(("gepSubleadingWTAConeCellsTowersEtaSK" + coneSuffix).c_str());
+        std::cout << "EtaSK configuration: towers from gepCellsTowersEtaSKTree, cones from gepWTAConeCellsTowersEtaSK" << coneSuffix << "\n";
+    }
+    // AOD g/jFEX jet trees dropped (GEP-only ntuples): same variables now read the resim *SimTree
+    // TTree* gFexSRJTree = (TTree*)herFile->Get("gFexSRJTree");
+    TTree* gFexSRJTree = (TTree*)herFile->Get("gFexSRJSimTree");
+    // TTree* gFexLeadingSRJTree = (TTree*)herFile->Get("gFexLeadingSRJTree");
+    TTree* gFexLeadingSRJTree = (TTree*)herFile->Get("gFexLeadingSRJSimTree");
+    // TTree* gFexSubleadingSRJTree = (TTree*)herFile->Get("gFexSubleadingSRJTree");
+    TTree* gFexSubleadingSRJTree = (TTree*)herFile->Get("gFexSubleadingSRJSimTree");
+    // TTree* gFexLRJTree = (TTree*)herFile->Get("gFexLRJTree");
+    TTree* gFexLRJTree = (TTree*)herFile->Get("gFexLRJSimTree");
+    // TTree* gFexLeadingLRJTree = (TTree*)herFile->Get("gFexLeadingLRJTree");
+    TTree* gFexLeadingLRJTree = (TTree*)herFile->Get("gFexLeadingLRJSimTree");
+    // TTree* gFexSubleadingLRJTree = (TTree*)herFile->Get("gFexSubleadingLRJTree");
+    TTree* gFexSubleadingLRJTree = (TTree*)herFile->Get("gFexSubleadingLRJSimTree");
     TTree* inTimeAntiKt4TruthJetsTree = (TTree*)herFile->Get("inTimeAntiKt4TruthJetsTree");
     TTree* leadingInTimeAntiKt4TruthJetsTree = (TTree*)herFile->Get("leadingInTimeAntiKt4TruthJetsTree");
     TTree* subleadingInTimeAntiKt4TruthJetsTree = (TTree*)herFile->Get("subleadingInTimeAntiKt4TruthJetsTree");
     TTree* outOfTimeAntiKt4TruthJetsTree = (TTree*)herFile->Get("outOfTimeAntiKt4TruthJetsTree");
     TTree* leadingOutOfTimeAntiKt4TruthJetsTree = (TTree*)herFile->Get("leadingOutOfTimeAntiKt4TruthJetsTree");
-    TTree* jFexSRJTree = (TTree*)herFile->Get("jFexSRJTree");
-    TTree* jFexLeadingSRJTree = (TTree*)herFile->Get("jFexLeadingSRJTree");
-    TTree* jFexSubleadingSRJTree = (TTree*)herFile->Get("jFexSubleadingSRJTree");
+    // TTree* jFexSRJTree = (TTree*)herFile->Get("jFexSRJTree");
+    TTree* jFexSRJTree = (TTree*)herFile->Get("jFexSRJSimTree");
+    // TTree* jFexLeadingSRJTree = (TTree*)herFile->Get("jFexLeadingSRJTree");
+    TTree* jFexLeadingSRJTree = (TTree*)herFile->Get("jFexLeadingSRJSimTree");
+    // TTree* jFexSubleadingSRJTree = (TTree*)herFile->Get("jFexSubleadingSRJTree");
+    TTree* jFexSubleadingSRJTree = (TTree*)herFile->Get("jFexSubleadingSRJSimTree");
     TTree* recoAntiKt10UFOCSSKJets = (TTree*)herFile->Get("recoAntiKt10UFOCSSKJets");
     TTree* leadingRecoAntiKt10UFOCSSKJets = (TTree*)herFile->Get("leadingRecoAntiKt10UFOCSSKJets");
     TTree* subleadingRecoAntiKt10UFOCSSKJets = (TTree*)herFile->Get("subleadingRecoAntiKt10UFOCSSKJets");
@@ -304,7 +335,7 @@ void callMakeEventDisplays(std::string jetTaggerInputFile, std::string herInputF
     truthbTree->SetBranchAddress("higgsIndex", &higgsIndexValues);
     truthbTree->SetBranchAddress("Et", &truthbquarksEtValues);
     truthbTree->SetBranchAddress("Energy", &truthbquarksEnergyValues);
-    truthbTree->SetBranchAddress("Et", &truthbquarkspTValues);
+    truthbTree->SetBranchAddress("pT", &truthbquarkspTValues);   // was "Et" twice: the rebind left truthbquarksEtValues unfilled
     truthbTree->SetBranchAddress("px", &truthbquarkspxValues);
     truthbTree->SetBranchAddress("py", &truthbquarkspyValues);
     truthbTree->SetBranchAddress("pz", &truthbquarkspzValues);
@@ -316,7 +347,7 @@ void callMakeEventDisplays(std::string jetTaggerInputFile, std::string herInputF
     truthHiggsTree->SetBranchAddress("invMass", &truthHiggsInvMassValues);
     truthHiggsTree->SetBranchAddress("Et", &truthHiggsEtValues);
     truthHiggsTree->SetBranchAddress("Energy", &truthHiggsEnergyValues);
-    truthHiggsTree->SetBranchAddress("Et", &truthHiggspTValues);
+    truthHiggsTree->SetBranchAddress("pT", &truthHiggspTValues);
     truthHiggsTree->SetBranchAddress("px", &truthHiggspxValues);
     truthHiggsTree->SetBranchAddress("py", &truthHiggspyValues);
     truthHiggsTree->SetBranchAddress("pz", &truthHiggspzValues);
@@ -566,6 +597,10 @@ void callMakeEventDisplays(std::string jetTaggerInputFile, std::string herInputF
         if(subjetType == "WTACone") subjetEtThreshold = 25.0;
         else if(subjetType == "jFEXSRJ") subjetEtThreshold = 50.0;
         else if(subjetType == "gFEXSRJ") subjetEtThreshold = 35.0;
+        // The emulation's subjet threshold when the tagger file name records it (_subjetEt<N>GeV); with tower inputs
+        // its subjets are the seed objects, so pair it with the matching subjetType
+        if (jetTaggerInputFile.find("_subjetEt") != std::string::npos && fileInfo.subjetEtThreshold > 0.0)
+            subjetEtThreshold = fileInfo.subjetEtThreshold;
         const double truthJetEtThreshold = 15.0;
         const double pileupJetEtThreshold = 15.0;
             std::cout << "test 2" << "\n";
@@ -580,6 +615,7 @@ void callMakeEventDisplays(std::string jetTaggerInputFile, std::string herInputF
         std::array<std::vector<double >, 2 > bEts; 
 
         for(unsigned int iCellsTower = 0; iCellsTower < nInputObjectsAlgorithmConfiguration; iCellsTower++){
+            if (iCellsTower >= (skBool ? gepCellsTowersSKEtValues : gepCellsTowersEtValues)->size()) break;   // fewer towers than input objects
             if(skBool){
                 cellsTowersHighestEtSeedPositions->Fill(gepCellsTowersSKEtaValues->at(iCellsTower), gepCellsTowersSKPhiValues->at(iCellsTower), gepCellsTowersSKEtValues->at(iCellsTower));
                 cellsTowersHighestEtTruthAndPileupJets->Fill(gepCellsTowersSKEtaValues->at(iCellsTower), gepCellsTowersSKPhiValues->at(iCellsTower), gepCellsTowersSKEtValues->at(iCellsTower));
@@ -591,22 +627,18 @@ void callMakeEventDisplays(std::string jetTaggerInputFile, std::string herInputF
             
         }
         std::cout << "seedObjectType: " << seedObjectType << "\n";
-        if(seedObjectType == "jFEXSRJ"){
-            seedJetPositions.push_back(std::make_pair(jFexSRJEtaValues->at(0), jFexSRJPhiValues->at(0)));
-            seedJetPositions.push_back(std::make_pair(jFexSRJEtaValues->at(1), jFexSRJPhiValues->at(1)));
-            additionalSeedJetPositions.push_back(std::make_pair(jFexSRJEtaValues->at(2), jFexSRJPhiValues->at(2)));
-            additionalSeedJetPositions.push_back(std::make_pair(jFexSRJEtaValues->at(3), jFexSRJPhiValues->at(3)));
-            additionalSeedJetPositions.push_back(std::make_pair(jFexSRJEtaValues->at(4), jFexSRJPhiValues->at(4)));
-            additionalSeedJetPositions.push_back(std::make_pair(jFexSRJEtaValues->at(5), jFexSRJPhiValues->at(5)));
+        if(seedObjectType == "jFEX" || seedObjectType == "jFEXSRJ"){   // ParseFileName returns "jFEX"
+            for(unsigned int ijFEX = 0; ijFEX < jFexSRJEtaValues->size() && ijFEX <= 5; ijFEX++){   // events can have < 6 SRJs
+                if(ijFEX <= 1) seedJetPositions.push_back(std::make_pair(jFexSRJEtaValues->at(ijFEX), jFexSRJPhiValues->at(ijFEX)));
+                else additionalSeedJetPositions.push_back(std::make_pair(jFexSRJEtaValues->at(ijFEX), jFexSRJPhiValues->at(ijFEX)));
+            }
         }
 
-        if(seedObjectType == "gFEXSRJ"){
-            seedJetPositions.push_back(std::make_pair(gFexSRJEtaValues->at(0), gFexSRJPhiValues->at(0)));
-            seedJetPositions.push_back(std::make_pair(gFexSRJEtaValues->at(1), gFexSRJPhiValues->at(1)));
-            additionalSeedJetPositions.push_back(std::make_pair(gFexSRJEtaValues->at(2), gFexSRJPhiValues->at(2)));
-            additionalSeedJetPositions.push_back(std::make_pair(gFexSRJEtaValues->at(3), gFexSRJPhiValues->at(3)));
-            additionalSeedJetPositions.push_back(std::make_pair(gFexSRJEtaValues->at(4), gFexSRJPhiValues->at(4)));
-            additionalSeedJetPositions.push_back(std::make_pair(gFexSRJEtaValues->at(5), gFexSRJPhiValues->at(5)));
+        if(seedObjectType == "gFEX" || seedObjectType == "gFEXSRJ"){   // ParseFileName returns "gFEX"
+            for(unsigned int igFEX = 0; igFEX < gFexSRJEtaValues->size() && igFEX <= 5; igFEX++){
+                if(igFEX <= 1) seedJetPositions.push_back(std::make_pair(gFexSRJEtaValues->at(igFEX), gFexSRJPhiValues->at(igFEX)));
+                else additionalSeedJetPositions.push_back(std::make_pair(gFexSRJEtaValues->at(igFEX), gFexSRJPhiValues->at(igFEX)));
+            }
         }
         
         else if(seedObjectType == "ConeJet"){
@@ -858,6 +890,8 @@ void callMakeEventDisplays(std::string jetTaggerInputFile, std::string herInputF
                 
             }
         }
+        // Higgs / b-quark markers and text need both Higgs with two b's each; skip them otherwise
+        const bool truthHHDrawable = higgses.size() >= 2 && bQuarks[0].size() >= 2 && bQuarks[1].size() >= 2;
         std::cout << "test 3.6" << "\n";
         {
             c.cd();
@@ -1033,7 +1067,7 @@ void callMakeEventDisplays(std::string jetTaggerInputFile, std::string herInputF
                 circle->Draw("same");    // overlay on the existing plot
             }
             std::cout << "test 4.3" << "\n";
-            if(signalString == "VBF_hh_4b_cvv0" || signalString == "VBF_hh_4b_cvv1" || signalString == "ggF_hh_4b"){
+            if((signalString == "VBF_hh_4b_cvv0" || signalString == "VBF_hh_4b_cvv1" || signalString == "ggF_hh_4b") && truthHHDrawable){
                 std::cout << "why are there no HIGGS " << "\n";
                 TEllipse *circle_h1 = new TEllipse(higgses[0].first, higgses[0].second, 0.1, 0.1); // R in both x and y
                 std::cout << "are there really no higgs" << "\n";
@@ -1160,8 +1194,8 @@ void callMakeEventDisplays(std::string jetTaggerInputFile, std::string herInputF
             y -= 0.10;        
             lat.DrawLatexNDC(0.05, y,
                     Form(" Leading Mass Approx=%.1f [GeV], Subleading Mass Approx =%.1f [GeV]",
-                    massApproxLead, massApproxSublead));        
-            if(signalString == "VBF_hh_4b_cvv0" || signalString == "VBF_hh_4b_cvv1" || signalString == "ggF_hh_4b"){
+                    massApproxLead, massApproxSublead));
+            if((signalString == "VBF_hh_4b_cvv0" || signalString == "VBF_hh_4b_cvv1" || signalString == "ggF_hh_4b") && truthHHDrawable){
                 //std::cout << "why not triggered" << "\n";
                 //std::cout << "y1: " << y << "\n";
                 y -= 0.10;
@@ -1277,8 +1311,9 @@ void makeJetTaggerEventDisplays(){
         "/data/larsonma/GEPHadronicEventReconstruction/ntuples/ggF_HHbbbb_v3/mc21_14TeV_HHbbbb_HLLHC_e8564_s4422_r16130_resim_DAOD_NTUPLE_GEP_000001.root",
         -1, true, "ggF_hh_4b", "WTACone", true);*/
 
-    // ggF hh->4b, rMerge=0.001, R=1.1 (WTACone subjets, SK)
-    callMakeEventDisplays(
+    // Previous production (outputNTuplesDev_CondorSubmission_NewSamples: WTA-cone seeds, 128 towers, SK, 25 GeV subjets;
+    // rMerge 2 despite the old "rMerge=0.001" label), kept for reference
+    /*callMakeEventDisplays(
         "/data/larsonma/LargeRadiusJets/outputNTuplesDev_CondorSubmission_NewSamples/mc21_14TeV_HHbbbb_HLLHC_e8564_s4422_r16130_rMerge_2_IOs_128_Seeds_2_R2_1.21_IO_gepCellsTowers_Seed_gepWTAConeCellsTowersJets_SK_subjetEt25GeV_ewm0_mep1_mec20GeV_v3.root",
         "/data/larsonma/GEPHadronicEventReconstruction/ntuples/ggF_HHbbbb_v4/mc21_14TeV_HHbbbb_HLLHC_e8564_s4422_r16130_DAOD_NTUPLE_GEP.root",
         -1, true, "ggF_hh_4b", "WTACone", true);
@@ -1286,7 +1321,31 @@ void makeJetTaggerEventDisplays(){
     callMakeEventDisplays(
         "/data/larsonma/LargeRadiusJets/outputNTuplesDev_CondorSubmission_NewSamples/mc21_14TeV_jj_JZ_e8557_s4422_r16130_rMerge_2_IOs_128_Seeds_2_R2_1.21_IO_gepCellsTowers_Seed_gepWTAConeCellsTowersJets_SK_subjetEt25GeV_ewm0_mep1_mec20GeV_v3.root",
         "/data/larsonma/GEPHadronicEventReconstruction/ntuples/QCD_Dijet_JZ*_v4/mc21_14TeV_jj_JZ*_e8557_s4422_r16130_DAOD_NTUPLE_GEP.root",
-        1, false, "jj_1", "WTACone", true);
+        1, false, "jj_1", "WTACone", true);*/
+
+    // Calibrated-jet production on the v4 ntuples (HLT LRJ study config): jFEX seeds, 256 towers, EtaSK T2, subjets =
+    // jFEX SRJs > 45 GeV; skBool -> EtaSK towers and calibrated EtaSK cones (see the EtaSK switch above)
+    // ggF hh->4b and JZ1, rMerge 0.001
+    callMakeEventDisplays(
+        "/data/larsonma/LargeRadiusJets/outputNTuplesDev_CalibJets/mc21_14TeV_HHbbbb_HLLHC_e8564_s4422_r16130_rMerge_0.001_IOs_256_Seeds_2_R2_1.21_IO_gepCellsTowers_Seed_jFEXSRJ_EtaSK_T2_subjetEt45GeV_ewm0_mep1_mec35GeV_v3.root",
+        "/data/larsonma/GEPHadronicEventReconstruction/ntuples/ggF_HHbbbb_v4/mc21_14TeV_HHbbbb_HLLHC_e8564_s4422_r16130_DAOD_NTUPLE_GEP.root",
+        -1, true, "ggF_hh_4b", "jFEXSRJ", true);
+
+    callMakeEventDisplays(
+        "/data/larsonma/LargeRadiusJets/outputNTuplesDev_CalibJets/mc21_14TeV_jj_JZ_e8557_s4422_r16130_rMerge_0.001_IOs_256_Seeds_2_R2_1.21_IO_gepCellsTowers_Seed_jFEXSRJ_EtaSK_T2_subjetEt45GeV_ewm0_mep1_mec35GeV_v3.root",
+        "/data/larsonma/GEPHadronicEventReconstruction/ntuples/QCD_Dijet_JZ*_v4/mc21_14TeV_jj_JZ*_e8557_s4422_r16130_DAOD_NTUPLE_GEP.root",
+        1, false, "jj_1", "jFEXSRJ", true);
+
+    // ggF hh->4b and JZ1, rMerge 2
+    callMakeEventDisplays(
+        "/data/larsonma/LargeRadiusJets/outputNTuplesDev_CalibJets/mc21_14TeV_HHbbbb_HLLHC_e8564_s4422_r16130_rMerge_2_IOs_256_Seeds_2_R2_1.21_IO_gepCellsTowers_Seed_jFEXSRJ_EtaSK_T2_subjetEt45GeV_ewm0_mep1_mec35GeV_v3.root",
+        "/data/larsonma/GEPHadronicEventReconstruction/ntuples/ggF_HHbbbb_v4/mc21_14TeV_HHbbbb_HLLHC_e8564_s4422_r16130_DAOD_NTUPLE_GEP.root",
+        -1, true, "ggF_hh_4b", "jFEXSRJ", true);
+
+    callMakeEventDisplays(
+        "/data/larsonma/LargeRadiusJets/outputNTuplesDev_CalibJets/mc21_14TeV_jj_JZ_e8557_s4422_r16130_rMerge_2_IOs_256_Seeds_2_R2_1.21_IO_gepCellsTowers_Seed_jFEXSRJ_EtaSK_T2_subjetEt45GeV_ewm0_mep1_mec35GeV_v3.root",
+        "/data/larsonma/GEPHadronicEventReconstruction/ntuples/QCD_Dijet_JZ*_v4/mc21_14TeV_jj_JZ*_e8557_s4422_r16130_DAOD_NTUPLE_GEP.root",
+        1, false, "jj_1", "jFEXSRJ", true);
 
     //callMakeEventDisplays("<jet_tagger_file>", "<her_input_file>",
     //    -1, true, "ggF_hh_4b", "gFEXSRJ", true);

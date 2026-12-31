@@ -58,6 +58,10 @@ echo ""
 # --- ATLAS/ROOT environment setup ---
 export ATLAS_LOCAL_ROOT_BASE=/cvmfs/atlas.cern.ch/repo/ATLASLocalRootBase
 export ALRB_localConfigDir=$HOME/localConfig
+# Grid proxy, for inputs read over XRootD (mc23)
+if [ -f "$HOME/x509proxy" ]; then
+    export X509_USER_PROXY=$HOME/x509proxy
+fi
 source ${ATLAS_LOCAL_ROOT_BASE}/user/atlasLocalSetup.sh --quiet
 asetup AnalysisBase,25.2.29
 

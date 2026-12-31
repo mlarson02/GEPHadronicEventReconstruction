@@ -24,6 +24,10 @@ echo ""
 # set -e must not be active while it runs.
 export ATLAS_LOCAL_ROOT_BASE=/cvmfs/atlas.cern.ch/repo/ATLASLocalRootBase
 export ALRB_localConfigDir=$HOME/localConfig
+# Grid proxy, for ntuples read over XRootD (mc23)
+if [ -f "$HOME/x509proxy" ]; then
+    export X509_USER_PROXY=$HOME/x509proxy
+fi
 source ${ATLAS_LOCAL_ROOT_BASE}/user/atlasLocalSetup.sh --quiet
 # Same ROOT the other analysis-stage jobs use (run_jet_tagger_emulation_job.sh etc.).
 asetup AnalysisBase,25.2.29

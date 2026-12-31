@@ -18,6 +18,7 @@
 #include "TSystem.h"
 #include "TDirectory.h"
 #include "TROOT.h"
+#include "TError.h"
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -245,7 +246,7 @@ void eventLoop(std::string inputNTuplePath, std::string outputNTuplePath,std::st
     TFile* inputFile = TFile::Open(inputNTuplePath.c_str(), "READ");
     if (!inputFile || inputFile->IsZombie()) {
         std::cerr << "Error: Could not open file " << inputNTuplePath << std::endl;
-        return;
+        gSystem->Exit(1);   // fail the job: a missing piece would shift every later event of the merged output
     }
 
     // Create new output ROOT file containing only jet tagger trees
@@ -399,6 +400,7 @@ void eventLoop(std::string inputNTuplePath, std::string outputNTuplePath,std::st
     // Event loop 
     unsigned int overlapRemovalCounter = 0;
     unsigned int eventsToProcess = gepBasicClustersTree->GetEntries();
+    gErrorAbortLevel = kError;   // from here on only read errors are left, e.g. XRootD: abort, not reuse the last event
     for (unsigned int iEvt = 0; iEvt < eventsToProcess; iEvt++) {
         //std::cout << "-----------------------" << "\n";
         //std::cout << "iEvt: " << iEvt << "\n";
@@ -629,23 +631,30 @@ void eventLoop(std::string inputNTuplePath, std::string outputNTuplePath,std::st
         if(algoVersion_ != 2){
             // FIXME add a boolean to enable/disable overlap removal
             // Perform overlap removal (OR) ensuring that leading, subleading seeds don't overlap within deltaR < 2.0 
-            std::cout << "seed 1 OR eta: " << seedValues[0].eta << " , phi: " << seedValues[0].phi << "\n";
-            std::cout << "seed 2 OR eta: " << seedValues[1].eta << " , phi: " << seedValues[1].phi << "\n";
+            // Per-event prints gated on lrjDbgE (first lrjDbgMax events): ungated they filled /home via condor .out (25 GB, 12-04)
+            if(lrjDbgE){
+                std::cout << "seed 1 OR eta: " << seedValues[0].eta << " , phi: " << seedValues[0].phi << "\n";
+                std::cout << "seed 2 OR eta: " << seedValues[1].eta << " , phi: " << seedValues[1].phi << "\n";
+            }
             unsigned int deltaR2LeadingSubleading = digitizedDeltaR2(seedValues[0].eta, seedValues[0].phi, seedValues[1].eta, seedValues[1].phi);
-            std::cout << "deltaR2leadingsubleading: " << deltaR2LeadingSubleading << "\n";
-            std::cout << "deltaR^2 cut: " << 2 * 2 * digitized_delta_R2Cut_ << "\n";
+            if(lrjDbgE){
+                std::cout << "deltaR2leadingsubleading: " << deltaR2LeadingSubleading << "\n";
+                std::cout << "deltaR^2 cut: " << 2 * 2 * digitized_delta_R2Cut_ << "\n";
+            }
             if(deltaR2LeadingSubleading <= 2 * 2 * digitized_delta_R2Cut_){
-                std::cout << "OR triggered" << "\n";
+                if(lrjDbgE) std::cout << "OR triggered" << "\n";
                 for(unsigned int iSeedOR = nSeedsOutput_; iSeedOR < nSeedsInput_; iSeedOR++){
-                    std::cout << "iSeedOR: " << iSeedOR << "\n";
+                    if(lrjDbgE) std::cout << "iSeedOR: " << iSeedOR << "\n";
                     if(seedValues[iSeedOR].et == 0 && seedValues[iSeedOR].eta == 0 && seedValues[iSeedOR].phi == 0) continue; // don't consider if et, eta, phi all = 0 (no jet)
                     unsigned int deltaR2LeadingSubleadingNthLeading = digitizedDeltaR2(seedValues[0].eta, seedValues[0].phi, seedValues[iSeedOR].eta, seedValues[iSeedOR].phi);
-                    std::cout << " deltaR2LeadingSubleadingNthLeading: " << deltaR2LeadingSubleadingNthLeading << "\n";
+                    if(lrjDbgE) std::cout << " deltaR2LeadingSubleadingNthLeading: " << deltaR2LeadingSubleadingNthLeading << "\n";
                     if(deltaR2LeadingSubleadingNthLeading > 2 * 2 * digitized_delta_R2Cut_){
                         //std::cout << "triggering for iSeedOR : "<< iSeedOR << "\n";
                         // Swap the entire (Et, eta, phi) triplet for original subleading, new subleading seed
-                        std::cout << "eta swap: " << seedValues[1].eta << " with:  "<< seedValues[iSeedOR].eta << "\n";
-                        std::cout << "phi swap: " << seedValues[1].phi << " with:  "<< seedValues[iSeedOR].phi << "\n";
+                        if(lrjDbgE){
+                            std::cout << "eta swap: " << seedValues[1].eta << " with:  "<< seedValues[iSeedOR].eta << "\n";
+                            std::cout << "phi swap: " << seedValues[1].phi << " with:  "<< seedValues[iSeedOR].phi << "\n";
+                        }
                         std::swap(seedValues[1].et, seedValues[iSeedOR].et); // Et
                         std::swap(seedValues[1].eta, seedValues[iSeedOR].eta); // eta
                         std::swap(seedValues[1].phi, seedValues[iSeedOR].phi); // phi
@@ -806,17 +815,19 @@ void eventLoop(std::string inputNTuplePath, std::string outputNTuplePath,std::st
             //std::cout << " ----------------- SEED POS OPT -----------------" << "\n";
             for (unsigned int iSeed = 0; iSeed < nSeedsOutput_; iSeed++){ // loop through and calculate deltaR between leading, subleading & 3rd - 6th highest Et JFEX SRJ
                 for (unsigned int iPreSeed = 0; iPreSeed < (nProtoSeeds_ - nSeedsOutput_); iPreSeed++){ // Loop through the number of considered
-                    std::cout << "-----------------------------------" << "\n";
-                    std::cout << "seed et: " << seedValues[iSeed].et << " , iPreSeed et:  " << seedValues[iPreSeed + nSeedsOutput_].et << "\n";
-                    std::cout << "iSeed (seed opt): " << iSeed << "\n";
-                    std::cout << "iPreSeed (seed opt): " << iPreSeed << "\n";
-                    std::cout << "seed eta: " << seedValues[iSeed].eta << " , seed phi: " << seedValues[iSeed].phi << "\n";
-                    
-                    std::cout << "undigi seed eta: " << undigitize_eta(seedValues[iSeed].eta) << " , seed phi: " << undigitize_phi(seedValues[iSeed].phi) << "\n";
-                    std::cout << "iPreSeed eta: " << seedValues[iPreSeed + nSeedsOutput_].eta << " , iPreSeed phi: " << seedValues[iPreSeed + nSeedsOutput_].phi << "\n";
-                    std::cout << " i eff: " << iPreSeed + nSeedsOutput_ << "\n";
-                    std::cout << "iPreSeed undigi eta: " << undigitize_eta(seedValues[iPreSeed + nSeedsOutput_].eta) << " , iPreSeed undigi phi: " << undigitize_phi(seedValues[iPreSeed + nSeedsOutput_].phi) << "\n";
-                    
+                    if(lrjDbgE){   // per-event, per-pair: ungated this filled /home (12-04)
+                        std::cout << "-----------------------------------" << "\n";
+                        std::cout << "seed et: " << seedValues[iSeed].et << " , iPreSeed et:  " << seedValues[iPreSeed + nSeedsOutput_].et << "\n";
+                        std::cout << "iSeed (seed opt): " << iSeed << "\n";
+                        std::cout << "iPreSeed (seed opt): " << iPreSeed << "\n";
+                        std::cout << "seed eta: " << seedValues[iSeed].eta << " , seed phi: " << seedValues[iSeed].phi << "\n";
+
+                        std::cout << "undigi seed eta: " << undigitize_eta(seedValues[iSeed].eta) << " , seed phi: " << undigitize_phi(seedValues[iSeed].phi) << "\n";
+                        std::cout << "iPreSeed eta: " << seedValues[iPreSeed + nSeedsOutput_].eta << " , iPreSeed phi: " << seedValues[iPreSeed + nSeedsOutput_].phi << "\n";
+                        std::cout << " i eff: " << iPreSeed + nSeedsOutput_ << "\n";
+                        std::cout << "iPreSeed undigi eta: " << undigitize_eta(seedValues[iPreSeed + nSeedsOutput_].eta) << " , iPreSeed undigi phi: " << undigitize_phi(seedValues[iPreSeed + nSeedsOutput_].phi) << "\n";
+                    }
+
                     // Don't consider zero Et pre-seeds
                     if(seedValues[iPreSeed + nSeedsOutput_].et == 0) continue; 
 
@@ -1379,6 +1390,7 @@ void jetTaggerEmulation(double rMergeCut, // Distance in r-phi plane to look for
     auto infile = explicitInputPath.empty() ? makeInputFileName(signalBool, signalString, "/home/larsonma/GEPHadronicEventReconstruction/data/inputNTuples/", pileup) : explicitInputPath;
     auto outntuplefile = makeOutputFileName(rMergeCut, numberIOs, nSeeds, RSquaredCut, signalBool, signalString, inputObjectType, seedObjectType, useSKObjects, algoVersion_, subjetEtThreshold, enableEtWeightedMidpoint, minEtSeedPosOptimization, minEtSeedPosOptimizationCut, outputNTupleDir(useCalibratedWTAConeJets), useEtaSKObjects, pileup,
                                           inputTowerEtThreshold);
+    outntuplefile = applyMC23SampleTag(outntuplefile, infile, outputNTupleDir(useCalibratedWTAConeJets), "rMerge_");
     if (fileIndex >= 0) {
         size_t pos = outntuplefile.rfind(".root");
         if (pos != std::string::npos)
@@ -1413,9 +1425,11 @@ void jetTaggerEmulation(double rMergeCut, // Distance in r-phi plane to look for
     std::cout << "outntuplefile: " << outntuplefile << "\n";
     if (writeMemPrints) std::cout << "outtextfile: " << outtextfile << "\n";
     std::cout << "calling event loop: " << "\n";
-    eventLoop(infile, outntuplefile, outtextfile, inputObjectType, seedObjectType, useSKObjects,
+    // Written as .part and renamed once complete, so a failed job leaves nothing hadd would pick up
+    eventLoop(infile, outntuplefile + ".part", outtextfile, inputObjectType, seedObjectType, useSKObjects,
         enableEtWeightedMidpoint, minEtSeedPosOptimization,
         minEtSeedPosOptimizationCut, subjetEtThreshold, useEtaSKObjects, inputTowerEtThreshold,
         useCalibratedWTAConeJets);
+    if (gSystem->Rename((outntuplefile + ".part").c_str(), outntuplefile.c_str()) != 0) gSystem->Exit(1);
     //gSystem->Exit(0);
 }

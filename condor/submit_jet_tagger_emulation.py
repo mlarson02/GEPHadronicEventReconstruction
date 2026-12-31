@@ -9,6 +9,7 @@ files; all *.root files found there become separate jobs.
 
 Usage:
   python3 submit_jet_tagger_emulation.py [--dry-run] [--max-jobs N] [--label LABEL] [--pu 140] [--uncalib]
+                                         [--campaign mc21] [--fidx N ...]
 
   --dry-run    print the .sub file without submitting
   --max-jobs N limit to first N jobs (useful for testing)
@@ -16,6 +17,9 @@ Usage:
   --pu N       pileup scenario (200 = default, 140 = the ntuples_PU140 mirrors)
   --uncalib    uncalibrated WTACone jets instead of the JES-calibrated ones; outputs go to
                outputNTuplesDev_gjTowerSamples_towerEtCutFixed (label gets "_uncalib")
+  --campaign C mc23 (default): the ntuples listed by make_ntuple_file_lists.sh (label gets "_mc23");
+               mc21: the local ntuples directories
+  --fidx N ... only these _file<N> pieces, to redo what hadd_emulator_outputs.sh reports as missing
 """
 
 import argparse
@@ -41,9 +45,9 @@ WRAPPER = Path(__file__).parent / "run_jet_tagger_emulation_job.sh"
 # Changed for this: ALGO_VERSIONS [2], R_MERGE_CUTS [0.001], N_IOS [8], INPUT_OBJECTS WTA cone
 # jets, and the WTA cone entry of SUBJET_ET_SCAN_BY_SEED commented out (so subjetEt 25 / mec 20).
 # T2 / EtaSK / ewm0 / mep1 / ggF + ttbar already matched. Restore the commented values after.
-ALGO_VERSIONS  = [3]
+ALGO_VERSIONS  = [2]
 #ALGO_VERSIONS  = [3]
-R_MERGE_CUTS   = [2]
+R_MERGE_CUTS   = [0.001]
 #R_MERGE_CUTS   = [2]
 R_SQUARED_CUTS = [1.21]
 # --- PU140 EtaSK backfill (2026-08-25) ------------------------------------------------
@@ -83,10 +87,11 @@ INPUT_OBJECTS  = ["gepWTAConeCellsTowersJets"]
 # SIGNAL_STRINGS is left at ggF + ttbar for parity with the existing gFEX _T0_ output (the
 # plot only needs ggF; dropping "ttbar_allhad" saves 200 of ~2400 jobs).
 # Restore the commented settings below once this backfill is done.
-SEED_OBJECTS   = ["jFEXSRJ"]
-#SEED_OBJECTS   = ["gepWTAConeCellsTowersJets", "jFEXSRJ", "gFEXSRJ"]
-#SEED_OBJECTS   = ["gepWTAConeCellsTowersJets"]
 #SEED_OBJECTS   = ["jFEXSRJ"]
+#SEED_OBJECTS   = ["gFEXSRJ"]
+#SEED_OBJECTS   = ["gepWTAConeCellsTowersJets", "jFEXSRJ", "gFEXSRJ"]
+SEED_OBJECTS   = ["gepWTAConeCellsTowersJets"]
+
 # --- SK / NoSK at T0 (no 2 GeV input-tower cut), 2026-08-28 -----------------------------
 # The T0 production so far is EtaSK ONLY, so a 1-1 EtaSK vs SK vs NoSK comparison is not
 # possible without these. EtaSK already exists at both IO counts, so it is deliberately NOT
@@ -105,13 +110,13 @@ SEED_OBJECTS   = ["jFEXSRJ"]
 # a true 2 GeV. The threshold is digitized consistently now, so new _T2_ EtaSK output is NOT
 # comparable with the _T2_ EtaSK files already on disk. _T0_ is unaffected either way.
 # gFEX EtaSK T2 backfill: T0 is already on disk, so only the 2 GeV arm is remade.
-INPUT_TOWER_ET_CUTS = [0.0, 1.0, 2.0]
+INPUT_TOWER_ET_CUTS = [0.0]
 #INPUT_TOWER_ET_CUTS = [0.0, 2.0]
 
 # gFEX EtaSK T2 backfill: [True] + ETA_SK_OBJECTS [True] is EtaSK alone (SK/NoSK exist).
-PU_SUPPRESSION = [True]
+PU_SUPPRESSION = [True, False]
 #PU_SUPPRESSION = [True, False]
-ETA_SK_OBJECTS = [False]  # True = use EtaSK PU-suppressed towers+jets (gepCellsTowers and WTAConeJets only)
+ETA_SK_OBJECTS = [True, False]  # True = use EtaSK PU-suppressed towers+jets (gepCellsTowers and WTAConeJets only)
 #ETA_SK_OBJECTS = [True, False]
 ET_WEIGHTED_MIDPOINTS      = [False]
 MIN_ET_SEED_POS_OPT        = [True]
@@ -135,7 +140,7 @@ MIN_ET_SEED_POS_OPT_CUT_BY_SEED = {
 # (subjet E_T - cut) offset fixed -- currently 5 GeV for every seed, so scanning
 # jFEX over 25/30/35/40 GeV pairs with mec 20/25/30/35 GeV.
 SUBJET_ET_SCAN_BY_SEED = {
-    #"jFEXSRJ":                   [30, 35],
+    "jFEXSRJ":                   [45],
     #"gFEXSRJ":                   [25, 30, 35, 40],
     #"gepWTAConeCellsTowersJets": [40, 45, 50, 55, 60],
 }
@@ -155,6 +160,10 @@ _NTUPLE_BASE_BY_PU = {
 }
 # Pileup scenario for this submission; set from --pu in main().
 PILEUP = 200
+# "mc23" reads the ntuple lists of make_ntuple_file_lists.sh (ntuples on MWT2 or /data), "mc21" the local
+# directories above. Set from --campaign in main(), whose default is mc23.
+CAMPAIGN = "mc21"
+_LIST_BASE_MC23 = Path(__file__).resolve().parent / "ntupleLists_mc23"
 # Seed / input with the JES-calibrated WTACone jets (*CalibJetsTree) — the default production.
 # --uncalib sets this False: the uncalibrated *JetsTree trees, written to the uncalibrated
 # production's directory (jetTaggerEmulation.cc outputNTupleDir). Set from --uncalib in main().
@@ -223,10 +232,15 @@ def bool_str(b: bool) -> str:
     return "true" if b else "false"
 
 
+def ntuple_base() -> str:
+    """Directory holding the per-sample directories for the selected campaign and pileup."""
+    return f"{_LIST_BASE_MC23}/PU{PILEUP}" if CAMPAIGN == "mc23" else _NTUPLE_BASE_BY_PU[PILEUP]
+
+
 def ntuple_dir(path: str) -> str:
     """Remap an INPUT_DIRS path (written for PU200) onto the selected pileup's
     ntuple base. PU140 mirrors the PU200 tree, so only the base differs."""
-    base = _NTUPLE_BASE_BY_PU[PILEUP]
+    base = ntuple_base()
     return path.replace(_NTUPLE_BASE, base, 1) if path.startswith(_NTUPLE_BASE) else path
 
 
@@ -249,6 +263,14 @@ def find_input_files(sample: str) -> list[str]:
     files = []
     for d in dirs:
         p = Path(d)
+        if CAMPAIGN == "mc23":
+            lists = list(p.glob("*_DAOD_NTUPLE_GEP.txt"))
+            if len(lists) != 1:   # all or nothing: a missing slice would shift the _file<N> numbers of the others
+                print(f"[warn] '{sample}': found {len(lists)} ntuple lists in {d}, need 1 "
+                      f"(make_ntuple_file_lists.sh --pu {PILEUP})")
+                return []
+            files.extend(lists[0].read_text().split())   # list order = output number = _file<N>
+            continue
         if not p.is_dir():
             print(f"[warn] Input directory not found for '{sample}': {d}")
             continue
@@ -300,6 +322,10 @@ def make_submit_file(jobs: list[dict], wrapper: str, label: str,
         "request_disk          = 4096",
         '+queue                = "short"',
         "getenv                = false",
+        # mc23 inputs are read over XRootD: needs the proxy, and a failed read is worth another try
+        *(["use_x509userproxy     = true",
+           "x509userproxy         = /home/larsonma/x509proxy",
+           "max_retries           = 2"] if CAMPAIGN == "mc23" else []),
         "",
         # pileup and calibration are fixed for the whole submission, so they go in the header
         # rather than the per-job ItemData.
@@ -372,6 +398,8 @@ def enumerate_jobs(log_dir: str, label: str) -> list[dict]:
 
                                 # Discover per-file parallelism
                                 input_files = find_input_files(sigstr)
+                                if not input_files and CAMPAIGN == "mc23":
+                                    sys.exit(f"[error] no mc23 inputs for '{sigstr}' at PU{PILEUP}")
                                 if not input_files:
                                     # Fall back: single job with empty path (uses makeInputFileName)
                                     input_files = [""]
@@ -421,14 +449,21 @@ def main():
     parser.add_argument("--pu", type=int, default=200, choices=[140, 200], metavar="PILEUP",
                         help="Pileup scenario (default: 200). 140 reads the ntuples_PU140 "
                              "mirror tree instead of ntuples.")
+    parser.add_argument("--campaign", default="mc23", choices=["mc23", "mc21"],
+                        help="mc23 (default): ntuple lists of make_ntuple_file_lists.sh. "
+                             "mc21: the local ntuples[_PU140] directories.")
+    parser.add_argument("--fidx", type=int, nargs="+", metavar="N",
+                        help="Submit only these _file<N> indices, e.g. the ones "
+                             "hadd_emulator_outputs.sh reports as missing")
     parser.add_argument("--uncalib", action="store_true",
                         help="Use the UNCALIBRATED WTACone jets (*JetsTree) instead of the "
                              "JES-calibrated *CalibJetsTree ones; outputs go to the uncalibrated "
                              "production directory.")
     args = parser.parse_args()
 
-    global PILEUP, CALIBRATED_WTACONE_JETS
+    global PILEUP, CALIBRATED_WTACONE_JETS, CAMPAIGN
     PILEUP = args.pu
+    CAMPAIGN = args.campaign
     CALIBRATED_WTACONE_JETS = not args.uncalib
 
     all_samples = list(SIGNAL_STRINGS) + ["BACKGROUND"]
@@ -450,9 +485,15 @@ def main():
                     print(f"  fidx {fidx:5d}  ->  {hits[fidx]}")
         return
 
+    if CAMPAIGN == "mc23":
+        args.label += "_mc23"
+        print(f"[campaign] mc23: reading the ntuple lists in {ntuple_base()}")
+        print("[campaign] Outputs take their sample name (mc23_13p6TeV_..., r17880 = PU200, r17879 = PU140) "
+              "from the input ntuple.")
     # Tag non-default pileup so PU140 logs/itemdata/sub files don't collide with PU200.
     if args.pu != 200:
         args.label += f"_PU{args.pu}"
+    if args.pu != 200 and CAMPAIGN == "mc21":
         print(f"[pileup] PU{args.pu}: reading inputs from {_NTUPLE_BASE_BY_PU[args.pu]}")
         print(f"[pileup] Outputs are tagged r16129 (PU140) instead of r16130 (PU200), "
               "so they sit alongside the PU200 ones without overwriting them.")
@@ -473,6 +514,12 @@ def main():
         print("[error] No jobs generated. Every (input object, seed object, ...) combination "
               "was filtered out — check that ETA_SK_OBJECTS is compatible with INPUT_OBJECTS.")
         sys.exit(1)
+
+    if args.fidx:
+        jobs = [j for j in jobs if j["fidx"] in args.fidx]
+        print(f"Limiting to input file index {args.fidx}: {len(jobs)} job(s) (--fidx)")
+        if not jobs:
+            sys.exit("[error] no job has these indices")
 
     if args.max_jobs > 0:
         jobs = jobs[:args.max_jobs]

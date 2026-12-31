@@ -6,7 +6,7 @@
 # ============================================================
 # Global job configuration
 # ============================================================
-VERSION="v33_GEPHadronicReconstruction_gFEXSoftHardMET_PU200"
+VERSION="v34_GEPHadronicReconstruction_gFEXSoftHardMET_PU200"
 ATHENA_TAG="Athena,25.0.71"
 
 # ============================================================

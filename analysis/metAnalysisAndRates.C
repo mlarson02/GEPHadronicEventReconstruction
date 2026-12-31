@@ -26,6 +26,7 @@
 #include "TROOT.h"
 #include "analysisHelperFunctions.h"
 #include "chainSource.h"
+#include "mc23Samples.h"   // use_mc23_: run the mc21 names below on the mc23 samples
 
 #include "/home/larsonma/atlasrootstyle/AtlasStyle.C"
 
@@ -77,13 +78,15 @@ std::string gProcLabel = "";
 int gPileup = 200;
 
 // Is this a PU140 path? Two conventions are recognised:
-//   * the reconstruction tag in the file name — r16129 = PU140, r16130 = PU200.
+//   * the reconstruction tag in the file name — r16129 = PU140, r16130 = PU200
+//     (mc23: r17879 = PU140, r17880 = PU200).
 //     This is the primary differentiator: HERNTupler stamps it into the ntuple
 //     names and the emulation carries it through to its own outputs, which land
 //     in the same directory for both pileup scenarios.
 //   * a PU140 / pu140 / _140 marker in the path, e.g. the ntuples_PU140 directory.
 bool IsPU140Path(const std::string& path) {
     return path.find("r16129") != std::string::npos ||
+           path.find("r17879") != std::string::npos ||
            path.find("PU140")  != std::string::npos ||
            path.find("pu140")  != std::string::npos ||
            path.find("_140")   != std::string::npos;
@@ -93,6 +96,7 @@ bool IsPU140Path(const std::string& path) {
 // sum-of-weights convention in HERNTupler.C). Detect from any input path.
 void SetPileupFromPath(const std::string& path) {
     gPileup = IsPU140Path(path) ? 140 : 200;
+    SetSqrtSFromPath(path);
 }
 
 // Draw the ATLAS "Work in progress" label (plus beam-energy / pileup info) in a
@@ -116,8 +120,8 @@ void DrawATLASLabel(double x = 0.20, double /*y*/ = 0.88, const char* status = "
     // gPileup <= 0 means no single pileup applies to the plot, so the info line drops the PU
     // quote rather than naming one of them — see SpanningPileupLabel, used by the rate-vs-mu
     // plots, which put PU140 and PU200 on one axis.
-    e.DrawLatex(x, yInfo, gPileup > 0 ? Form("#sqrt{s} = 14 TeV, #LTPU#GT = %d", gPileup)
-                                      : Form("#sqrt{s} = 14 TeV"));
+    e.DrawLatex(x, yInfo, gPileup > 0 ? Form("#sqrt{s} = %s TeV, #LTPU#GT = %d", sqrt_s_label_.c_str(), gPileup)
+                                      : Form("#sqrt{s} = %s TeV", sqrt_s_label_.c_str()));
     // Process label at the top-right of the strip (right-aligned), to the right of "ATLAS <status>".
     if (!gProcLabel.empty()) {
         TLatex s; s.SetNDC(); s.SetTextFont(42); s.SetTextColor(kBlack); s.SetTextSize(0.042);
@@ -165,6 +169,8 @@ std::string ProcLabelFromPath(const std::string& path) {
     if (tag.find("ZvvH125_bb")    != std::string::npos) return "Z #rightarrow #nu#bar{#nu}, H #rightarrow b#bar{b}";
     if (tag.find("VBFH125_ZZ4nu") != std::string::npos) return "VBF H #rightarrow ZZ #rightarrow 4#nu";
     if (tag.find("Zmumu")         != std::string::npos) return "Z #rightarrow mumu";
+    if (tag.find("HtoSUEP_ggH")   != std::string::npos) return "ggF H #rightarrow SUEP";
+    if (tag.find("Zprime_tthad")  != std::string::npos) return "Z' #rightarrow t#bar{t} [had]";
     if (tag.find("ttbar") != std::string::npos) {
         if (tag.find("semilep") != std::string::npos) return "t#bar{t} semileptonic decay";
         if (tag.find("dilep")   != std::string::npos) return "t#bar{t} dileptonic decay";
@@ -197,19 +203,41 @@ const bool applyHSTPFilter = true;
 // emulation outputs made from them (metEmulation.cc with use_calibrated_wtacone_jets_ = true). Switch
 // together with metEmulation.cc.
 const bool use_calibrated_wtacone_jets_ = true;
-const std::string met_emulation_dir_ = use_calibrated_wtacone_jets_ ? "/data/larsonma/GEPMET/outputNTuplesDev_METv4_CalibJets/"
-                                                                    : "/data/larsonma/GEPMET/outputNTuplesDev_METv3/";
+// Output directory of each MET emulation production (metEmulation.cc metOutputDir); METv3/ = DAOD-era uncalibrated
+std::string metEmulationDir(bool calibrated) {
+    return calibrated ? "/data/larsonma/GEPMET/outputNTuplesDev_METv4_CalibJets/"
+                      : "/data/larsonma/GEPMET/outputNTuplesDev_METv4_UncalibJets/";
+}
+const std::string met_emulation_dir_ = metEmulationDir(use_calibrated_wtacone_jets_);
+
+// Jet calibration of the production a MET emulation output belongs to, from its directory
+bool metEmuUsesCalibratedJets(const std::string& emuPath) {
+    if (emuPath.rfind(metEmulationDir(true), 0) == 0) return true;
+    if (emuPath.rfind(metEmulationDir(false), 0) == 0 ||
+        emuPath.rfind("/data/larsonma/GEPMET/outputNTuplesDev_METv3/", 0) == 0) return false;
+    return use_calibrated_wtacone_jets_;
+}
+bool allMetEmuUseCalibratedJets(const std::vector<std::pair<std::string, std::string>>& files) {
+    for (const auto& f : files) if (!metEmuUsesCalibratedJets(f.second)) return false;
+    return true;
+}
 
 // true = read the unmerged per-job pieces instead of the hadd'd files: HERNTupler <ntuple>_NNNNNN.root
 // and MET emulation <emu>_file<N>.root, chained in matching event order (ChainSource::OpenUnmergedPair).
 // The configured paths stay the merged names. met_emu_inputs_per_file_ = FILES_PER_JOB of
-// condor/submit_met_emulation.py at the time the emulation was submitted.
+// condor/submit_met_emulation.py at the time the emulation was submitted (1 for mc23).
 const bool use_unmerged_inputs_     = false;
-const int  met_emu_inputs_per_file_ = 5;
+const int  met_emu_inputs_per_file_ = use_mc23_ ? 1 : 5;
+
+// Resimulated gFEX SumET (gFexMET*SimTree gSumET) is 4x too small in every GEP ntuple so far:
+// GepOutputReader multiplies xAOD gFexGlobalRoI::SumEt(), already in MeV, by 0.25. Set to 1.0 for
+// GEP ntuples made after that is fixed. AOD gFEX SumET and all gFEX MET are unaffected.
+//const double gfex_resim_sumet_scale_ = 4.0;   // pre-v42 GEP ntuples
+const double gfex_resim_sumet_scale_ = 1.0;      // v42+ (SumET fixed 11-12)
 
 // Input tree of the WTACone CellsTowers jets of one PU-suppression variant ("", "SK" or "EtaSK")
-std::string wtaConeCellsTowersJetsTreeName(const std::string& variant) {
-    return "gepWTAConeCellsTowers" + variant + (use_calibrated_wtacone_jets_ ? "CalibJetsTree" : "JetsTree");
+std::string wtaConeCellsTowersJetsTreeName(const std::string& variant, bool calibrated = use_calibrated_wtacone_jets_) {
+    return "gepWTAConeCellsTowers" + variant + (calibrated ? "CalibJetsTree" : "JetsTree");
 }
 
 // Disable every input branch this macro never reads, so GetEntry stops decompressing data that
@@ -466,6 +494,10 @@ const char* resSumETLabel[nResMETTypes] = {
     "GEP #Sigma E_{T} [GeV]", "GEP #Sigma E_{T} [GeV]", "GEP #Sigma E_{T} [GeV]"
 };
 
+// Z->mumu dimuon-pT turn-ons. Off until the resubmitted Zmumu GEP ntuples (with --truthParticles muons)
+// are processed: v42 carries no truth muons, so dimuonPt is -1 everywhere. Set true to re-enable.
+const bool run_zmumu_dimuon_turnons_ = false;
+
 // Rate points the Z->mumu dimuon-pT turn-on curves are matched to.
 const int    nMuRates = 3;
 const double muRatesHz[nMuRates]   = { 40e3, 60e3, 80e3 };
@@ -508,9 +540,9 @@ const int    kTrigJetPUSupIdxDefault = 2;      // EtaSK
 // --- Average background rate vs pileup (mu) --------------------------------------------------
 // Fixed MET thresholds the rate-vs-mu curves are evaluated at [GeV]. One canvas per threshold,
 // with every MET type from the table above (GEP + L1Calo) overlaid on it.
-const int    nRateVsMuThr = 3;
-const double rateVsMuThr[nRateVsMuThr]     = { 50.0, 75.0, 100.0 };
-const char*  rateVsMuThrName[nRateVsMuThr] = { "50GeV", "75GeV", "100GeV" };
+const int    nRateVsMuThr = 7;
+const double rateVsMuThr[nRateVsMuThr]     = { 25.0, 37.5, 50.0, 62.5, 75.0, 87.5, 100.0 };
+const char*  rateVsMuThrName[nRateVsMuThr] = { "25GeV", "37.5GeV", "50GeV", "62.5GeV", "75GeV", "87.5GeV", "100GeV" };
 // mu axis, in bins of 4 interactions. The HL-LHC samples are generated on a flat mu profile —
 // 120-160 at PU140, 180-220 at PU200 — so one axis spanning both is exactly what a matched pair
 // of samples populates. The 160-180 gap between them stays empty: no sample lives there, and
@@ -521,7 +553,29 @@ const double muAxisMax = 220.0;
 // Which EventInfo pileup quantity to bin on. actualInteractionsPerCrossing is the in-time
 // pileup of the crossing itself; averageInteractionsPerCrossing is the mu it was generated at,
 // which is the one that comes out exactly flat over the ranges above. HERNTupler writes both.
-const bool rateVsMuUseAverageMu = false;
+// true while on the v42/v43 GEP ntuples: they have no actualInteractionsPerCrossing (HERNTupler writes -1).
+// Back to false once the resubmitted ntuples carry it.
+const bool rateVsMuUseAverageMu = true;
+
+// --- Average background rate vs bunch-train position -----------------------------------------
+// Same fixed thresholds as rate vs mu, binned in distFrontBunchTrain: the distance in BCIDs from
+// the front of the train (BunchCrossingCondData in the GEP job; -1 = unknown, skipped). One
+// canvas per threshold per file, plus a 2D of train position vs mu.
+const bool   fillRateVsTrainPos = true;
+const int    nTrainPosBins      = 50;     // 1 BCID per bin
+const double trainPosAxisMin    = 0.0;
+const double trainPosAxisMax    = 50.0;
+// Rate vs MET threshold in fixed train-position intervals, one canvas per MET type. Positions at or
+// past n_train_pos_intervals_ * train_pos_interval_width_ are counted and dropped.
+const int n_train_pos_intervals_    = 12;
+const int train_pos_interval_width_ = 4;   // [BCID]
+// All BX vs train bulk: rate vs threshold, rate vs efficiency and 80 kHz turn-ons per MET type, with
+// signal AND background restricted to distFrontBunchTrain in [train_bulk_min_, train_bulk_max_],
+// clear of the front-of-train LAr baseline-correction excess. Needs fillRateVsTrainPos.
+// Output: <per-file dir>/BunchTrain/AllBX_vs_BX<min>to<max>/
+const bool compare_train_bulk_ = true;
+const int  train_bulk_min_     = 20;   // [BCID], inclusive
+const int  train_bulk_max_     = 44;   // [BCID], inclusive
 
 // --- GEP input-object multiplicity (jets and towers) -----------------------------------------
 // How many jets and towers the MET emulator is handed per event, and how that count falls as an
@@ -550,16 +604,20 @@ const char* puSupShort[nPUSup]   = { "NoSK",  "SK", "EtaSK" };
 // no error bars — the uncertainty on the mean is far too small to see at these sample sizes, and
 // the event-to-event spread, while large, is not an uncertainty on what is plotted.
 const int    nTowerThrPts = 21;   const double towerThrStep = 0.5;   // 0, 0.5, ... 10 GeV
-const int    nJetThrPts   = 11;   const double jetThrStep   = 5.0;   // 0, 5,   ... 50 GeV
+const int    nJetThrPts   = 21;   const double jetThrStep   = 5.0;   // 0, 5,   ... 100 GeV (calibrated E_T)
 const double towerThrMax  = 10.0;
-const double jetThrMax    = 50.0;
+const double jetThrMax    = 100.0;
 
 // Top of the y axis on the multiplicity-vs-threshold canvases. Fixed rather than derived from the
 // curves: both peak at threshold 0, the far LEFT of the axis, while the legend sits top-right, so
 // the automatic legend clearance reserves headroom the canvas does not need and pushes the
 // interesting part of the curve into the bottom half.
 const double kTowerMultThrYMax = 5e4;
-const double kJetMultThrYMax   = 4.0;
+const double kJetMultThrYMax   = 10.0;   // = kMaxJetCount
+const double kMaxJetCount      = 10.0;   // maxJetsConsidered_; jet 99th-percentile risers are clamped to it
+const char*  jetThrAxisTitle(bool calibrated) {
+    return calibrated ? "Calibrated jet E_{T} threshold [GeV]" : "Jet E_{T} threshold [GeV]";
+}
 
 // --- Tower multiplicity percentile ------------------------------------------------------------
 // The mean tower count says what a typical crossing costs; it says nothing about the tail, which
@@ -717,7 +775,8 @@ void drawComponentMultiDist(std::vector<TH1F*> hists, const std::vector<std::str
                             const std::string& title, const std::string& xLabel,
                             const std::string& outputPath, bool logy = true,
                             const std::string& units = "GeV",
-                            const std::string& signalName = "") {
+                            const std::string& signalName = "",
+                            double xAbsMax = -1.0) {   // > 0: display x in [-xAbsMax, xAbsMax]
     if (hists.empty()) return;
     ProcLabelOverride procLbl(signalName);   // process name goes top-right, not in the legend
     std::vector<double> means, medians;
@@ -762,6 +821,7 @@ void drawComponentMultiDist(std::vector<TH1F*> hists, const std::vector<std::str
             : Form("Fraction of Events / %.4g %s", hists[i]->GetBinWidth(1), units.c_str()));
         hists[i]->SetMaximum(yCeiling);
         hists[i]->SetMinimum(yFloor);
+        if (xAbsMax > 0.0) hists[i]->GetXaxis()->SetRangeUser(-xAbsMax, xAbsMax);
         hists[i]->Draw(i == 0 ? "HIST" : "HIST SAME");
         if (i < labels.size())
             leg.AddEntry(hists[i], Form("%s (mean=%+.2f, med=%+.2f%s%s)",
@@ -770,6 +830,7 @@ void drawComponentMultiDist(std::vector<TH1F*> hists, const std::vector<std::str
     }
     leg.Draw();
     c.cd(); DrawATLASLabel(); c.SaveAs(outputPath.c_str());
+    if (xAbsMax > 0.0) for (auto* h : hists) h->GetXaxis()->UnZoom();   // hists are reused by later plots
 }
 
 // -----------------------------------------------------------------------
@@ -850,10 +911,14 @@ void drawOverlayMulti(std::vector<TH1F*>& sigs, std::vector<TH1F*>& backs,
     int nConfigs = (int)std::max(sigs.size(), backs.size());
     if (nLegCols < 1) nLegCols = 1;
     const int nLegRows = (2 * nConfigs + nLegCols - 1) / nLegCols;
-    double legTop = 0.88, legH = 0.06 * nLegRows;
-    TLegend leg(nLegCols > 1 ? 0.20 : 0.38, legTop - legH, 0.92, legTop);
+    // Multi-column: below the 0.86 frame top DrawATLASLabel sets, tighter rows, smaller text and
+    // line samples so the right column stays inside the frame.
+    const bool multiCol = nLegCols > 1;
+    double legTop = multiCol ? 0.84 : 0.88, legH = (multiCol ? 0.05 : 0.06) * nLegRows;
+    TLegend leg(multiCol ? 0.18 : 0.38, legTop - legH, multiCol ? 0.90 : 0.92, legTop);
     leg.SetBorderSize(0); leg.SetFillStyle(0);
-    leg.SetTextSize(nLegCols > 1 ? 0.026 : 0.030);
+    leg.SetTextSize(multiCol ? 0.022 : 0.030);
+    if (multiCol) leg.SetMargin(0.15);
     leg.SetNColumns(nLegCols);
 
     bool first = true;
@@ -900,7 +965,8 @@ void drawSignalsVsSharedBackground(std::vector<TH1F*> sigs, const std::vector<st
                                    TH1F* back, const std::string& backLabel,
                                    const std::string& title, const std::string& xLabel,
                                    const std::string& outputPath,
-                                   const std::string& signalName = "") {
+                                   const std::string& signalName = "",
+                                   double yMaxOverride = -1.0) {   // > 0: fixed y-axis ceiling
     if (sigs.empty() || !back) return;
     ProcLabelOverride procLbl(signalName);   // process name goes top-right, not in the legend
     for (auto* h : sigs) normalizeHist(h);
@@ -928,7 +994,8 @@ void drawSignalsVsSharedBackground(std::vector<TH1F*> sigs, const std::vector<st
     const double kFloorDecades = 6.0;
     const double yFloor   = ymax * std::pow(10.0, -kFloorDecades);
     const double freeFrac = std::min(0.60, std::max(0.0, (0.86 - (legTop - legH)) / 0.72 + 0.04));
-    const double yCeiling = yFloor * std::pow(10.0, kFloorDecades / (1.0 - freeFrac));
+    const double yCeiling = yMaxOverride > 0.0 ? yMaxOverride
+                                               : yFloor * std::pow(10.0, kFloorDecades / (1.0 - freeFrac));
     const std::string yTitle = Form("Fraction of Events / %.4g GeV", sigs[0]->GetBinWidth(1));
 
     auto style = [&](TH1F* h, Color_t col, Style_t ls) {
@@ -1189,6 +1256,130 @@ void drawRateVsMuOverlay(const std::vector<TGraphErrors*>& graphs,
 }
 
 // -----------------------------------------------------------------------
+// Average background rate vs distance from the bunch-train front at a FIXED MET threshold, one
+// curve per algorithm. Per file, so a single pileup: the ATLAS label quotes gPileup as usual.
+// Same palette and legend layout as drawRateVsMuOverlay; the caller deletes the graphs.
+void drawRateVsTrainPosOverlay(const std::vector<TGraphErrors*>& graphs,
+                               const std::vector<std::string>& labels,
+                               const std::string& title, const std::string& outputPath,
+                               const std::string& legHeader = "") {
+    if (graphs.empty()) return;
+    BkgProcLabel bkgProc;
+    TCanvas c("c", title.c_str(), 700, 600);
+    gPad->SetLeftMargin(0.16); gPad->SetBottomMargin(0.14); gPad->SetTicks(1,1);
+    gPad->SetLogy();
+
+    const int nLegCols = 2;
+    const int nLegRows = (int)((graphs.size() + nLegCols - 1) / nLegCols)
+                       + (legHeader.empty() ? 0 : 1);
+    const double legTop = 0.84, legH = 0.045 * nLegRows;
+    TLegend leg(0.40, legTop - legH, 0.97, legTop);
+    leg.SetBorderSize(0); leg.SetFillStyle(0); leg.SetTextSize(0.026);
+    leg.SetNColumns(nLegCols);
+    if (!legHeader.empty()) leg.AddEntry((TObject*)nullptr, legHeader.c_str(), "");
+
+    const int     mcols[]    = { kBlack, kP10Red, kP10Blue, kP10Green, kP10Violet, kP10Orange, kP10Cyan, kP10Brown };
+    const Style_t mkstyles[] = { 20, 21, 22, 23, 29, 33, 34, 47 };
+    const int nMcols = 8, nStyles = 8;
+
+    double yMinSeen = 0.0, yMaxSeen = 0.0;
+    for (const auto* g : graphs)
+        for (int p = 0; p < g->GetN(); ++p) {
+            const double y = g->GetY()[p];
+            if (y <= 0.0) continue;
+            if (yMaxSeen == 0.0 || y > yMaxSeen) yMaxSeen = y;
+            if (yMinSeen == 0.0 || y < yMinSeen) yMinSeen = y;
+        }
+    if (yMaxSeen == 0.0) { std::cout << "  [rate vs train pos] no positive rates — " << outputPath << " skipped\n"; return; }
+
+    for (unsigned int i = 0; i < graphs.size(); i++) {
+        TGraphErrors* g = graphs[i];
+        g->SetLineColor(mcols[i % nMcols]);   g->SetLineWidth(2);
+        g->SetMarkerColor(mcols[i % nMcols]); g->SetMarkerStyle(mkstyles[i % nStyles]); g->SetMarkerSize(0.8);
+        g->SetTitle((title + ";Distance from bunch-train front [BCID];Rate [Hz]").c_str());
+        g->Draw(i == 0 ? "AP" : "P SAME");
+        if (i == 0) {
+            g->GetXaxis()->SetLimits(trainPosAxisMin, trainPosAxisMax);
+            g->SetMinimum(yMinSeen * 0.3);
+            g->SetMaximum(yMaxSeen * 20.0);   // legend headroom, as in drawRateVsMuOverlay
+        }
+        leg.AddEntry(g, labels[i].c_str(), "lp");
+    }
+    leg.Draw();
+    gPad->Modified(); gPad->Update(); gPad->RedrawAxis();
+    c.cd(); DrawATLASLabel(); c.SaveAs(outputPath.c_str());
+}
+
+// -----------------------------------------------------------------------
+// Average background rate vs threshold for ONE MET type, one curve per bunch-train-position
+// interval. The caller normalizes each histogram to the crossing rate over its own interval.
+void drawRateVsThrTrainPosOverlay(const std::vector<TH1F*>& backs_weighted,
+                                  const std::vector<std::string>& labels,
+                                  const std::string& title, const std::string& xLabel,
+                                  const std::string& outputPath,
+                                  const std::string& legHeader = "") {
+    if (backs_weighted.empty()) return;
+    BkgProcLabel bkgProc;
+    TCanvas c("c", title.c_str(), 700, 600);
+    gPad->SetLeftMargin(0.16); gPad->SetBottomMargin(0.14); gPad->SetTicks(1,1);
+    gPad->SetLogy();
+
+    // Header on its own row (SetHeader spans all columns), intervals three to a row.
+    const int nLegCols = 3;
+    const int nLegRows = (int)((backs_weighted.size() + nLegCols - 1) / nLegCols)
+                       + (legHeader.empty() ? 0 : 1);
+    const double legTop = 0.84, legH = 0.045 * nLegRows;
+    TLegend leg(0.46, legTop - legH, 0.86, legTop);
+    leg.SetBorderSize(0); leg.SetFillStyle(0); leg.SetTextSize(0.026); leg.SetMargin(0.3);
+    leg.SetNColumns(nLegCols);
+    if (!legHeader.empty()) leg.SetHeader(legHeader.c_str(), "C");
+
+    // drawRateVsThresholdMulti's 16-entry palette; the 8-entry one above runs out at twelve intervals.
+    const int     mcols[]    = { kBlack, kP10Red, kP10Blue, kP10Green, kP10Violet, kP10Orange, kP10Cyan, kP10Brown,
+                                 kP10Ash, kP10Yellow, kP8Pink, kP8Blue, kP6Grape, kP8Azure, kP6Red, kP6Violet };
+    const Style_t mkstyles[] = { 20, 21, 22, 23, 29, 33, 34, 47, 43, 45, 39, 41, 48, 49, 24, 25 };
+    const int nMcols = 16, nStyles = 16;
+
+    std::vector<TGraphErrors*> graphs;
+    double yMaxSeen = 0.0, xEndSeen = 0.0;
+    for (unsigned int i = 0; i < backs_weighted.size(); i++) {
+        TGraphErrors* g = makeRateGraph(backs_weighted[i], mcols[i % nMcols], mkstyles[i % nStyles]);
+        for (int p = g->GetN() - 1; p >= 0; --p)
+            if (g->GetY()[p] < kRateVsThrMinRateHz) g->RemovePoint(p);
+        for (int p = 0; p < g->GetN(); ++p) yMaxSeen = std::max(yMaxSeen, g->GetY()[p]);
+        if (g->GetN() > 0) {   // upper edge of the last bin this curve reaches
+            TAxis* ax = backs_weighted[i]->GetXaxis();
+            xEndSeen = std::max(xEndSeen, ax->GetBinUpEdge(ax->FindFixBin(g->GetX()[g->GetN() - 1])));
+        }
+        g->SetTitle((title + ";" + xLabel + ";Rate [Hz]").c_str());
+        graphs.push_back(g);
+    }
+    if (yMaxSeen == 0.0 || graphs[0]->GetN() == 0) {
+        std::cout << "  [rate vs thr per train pos] no rates above floor — " << outputPath << " skipped\n";
+        for (auto* g : graphs) delete g;
+        return;
+    }
+
+    // Threshold axis ends at the next 50 GeV past the furthest curve, capped at kRateVsThrXMax.
+    const double xMax = std::min(kRateVsThrXMax, std::ceil(xEndSeen / 50.0) * 50.0);
+
+    for (unsigned int i = 0; i < graphs.size(); i++) {
+        TGraphErrors* g = graphs[i];
+        g->Draw(i == 0 ? "AP" : "P SAME");
+        if (i == 0) {
+            g->GetXaxis()->SetLimits(backs_weighted[0]->GetXaxis()->GetXmin(), xMax);
+            g->SetMinimum(kRateVsThrMinRateHz);
+            g->SetMaximum(yMaxSeen * 5.0);   // legend headroom: the fitted x range pulls curves under it
+        }
+        leg.AddEntry(g, labels[i].c_str(), "lp");
+    }
+    leg.Draw();
+    gPad->Modified(); gPad->Update(); gPad->RedrawAxis();
+    c.cd(); DrawATLASLabel(); c.SaveAs(outputPath.c_str());
+    for (auto* g : graphs) delete g;
+}
+
+// -----------------------------------------------------------------------
 // Per-JZ-slice rate-vs-threshold overlay drawn as points (markers, not HIST),
 // mirroring OverlayAndSave's 10-colour JZ palette + right-side JZ0..JZ9 legend.
 // Rate is the cumulative weighted integral above each threshold; yScale converts
@@ -1413,13 +1604,15 @@ TGraphErrors* makeMultVsThresholdGraph(TProfile* prof, Color_t col, Style_t mark
 // Each x bin's y projection is the distribution of the per-event count at that threshold, and
 // GetQuantiles on it returns the count that `prob` of the (weighted) crossings fall below. Bins
 // with no entries are dropped rather than drawn at zero.
-TGraph* makeMultPercentileGraph(TH2* h2, double prob, Color_t col) {
+TGraph* makeMultPercentileGraph(TH2* h2, double prob, Color_t col,
+                                double maxValue = -1.0) {   // > 0: clamp (GetQuantiles interpolates past the top count)
     std::vector<double> thresholds, values;
     for (int iBin = 1; iBin <= h2->GetNbinsX(); iBin++) {
         TH1D* py = h2->ProjectionY("_mult_py", iBin, iBin);
         if (py->Integral() > 0.0) {
             double q = 0.0, p = prob;
             py->GetQuantiles(1, &q, &p);
+            if (maxValue > 0.0) q = std::min(q, maxValue);
             thresholds.push_back(h2->GetXaxis()->GetBinCenter(iBin));
             values.push_back(q);
         }
@@ -1644,6 +1837,9 @@ double findThreshold(TH1F* back_hw, double targetRateHz) {
 // from this one body. The signature is unchanged so the ~58 call sites are untouched; legX1
 // and legY1 are now meaningless (the legend is placed by the template) and are kept, unnamed,
 // only so those calls still compile.
+// Integrated signal efficiency per turn-on histogram name (Clone keeps the name), shown in the turn-on legends
+std::map<std::string, double> turnon_int_eff_;
+
 void drawTurnOnOverlay(std::vector<TH1F*> effs, const std::vector<std::string>& labels,
                        const std::string& title, const std::string& outputPath,
                        const std::vector<double>& thresholds = {},
@@ -1664,8 +1860,11 @@ void drawTurnOnOverlay(std::vector<TH1F*> effs, const std::vector<std::string>& 
     for (unsigned int i = 0; i < effs.size(); i++) {
         if (!effs[i]) continue;
         std::string lbl = labels[i];
-        if (!thresholds.empty() && i < (int)thresholds.size())
+        if (!thresholds.empty() && i < (int)thresholds.size()) {
             lbl += Form(" (thr=%.1f GeV)", thresholds[i]);
+            auto itEff = turnon_int_eff_.find(effs[i]->GetName());
+            if (itEff != turnon_int_eff_.end()) lbl += Form(" [#varepsilon_{int}=%.3f]", itEff->second);
+        }
         TurnOnCurve tc;
         tc.h = effs[i]; tc.label = lbl;
         tc.color = mcols[i % nMcols]; tc.marker = mkstyles[i % nMcols];
@@ -1707,6 +1906,11 @@ void drawTurnOnOverlay(std::vector<TH1F*> effs, const std::vector<std::string>& 
     // Turn-on bins are fine only out to 400 GeV (turnOnBinEdges: 20 GeV steps to 400, then 50),
     // so the cap costs nothing but the coarse tail.
     opts.xMax         = 400.0;
+    // VBF H -> ZZ -> 4nu: almost no events below 25 GeV truth MET, so those bins are just spikes.
+    if (gProcLabel.find("ZZ #rightarrow 4#nu") != std::string::npos) opts.xMin = 25.0;
+    // Narrow marker box so the right legend column ends inside the frame.
+    opts.legendMargin = 0.10;
+    opts.legendFit    = true;   // box clear of the tick marks, text sized to fill it
     // The ratio denominator is the first curve drawn (opts.refIndex above), which is the
     // deliberate baseline at every one of this macro's call sites: where an overlay carries a
     // gFEX JwoJ curve it is already first, and the GEP-only and jFEX-only overlays have no gFEX
@@ -2071,7 +2275,8 @@ void drawRateVsEffOverlay(std::vector<TGraph*> graphs,
                           const std::vector<std::string>& labels,
                           const std::string& outputPath,
                           const std::string& signalName = "",
-                          double minRateHz = kRateVsEffMinRateHz) {
+                          double minRateHz = kRateVsEffMinRateHz,
+                          double lineRateHz = kTDRRateHz) {   // dashed reference rate
     if (graphs.empty()) return;
     ProcLabelOverride procLbl(signalName);   // process name goes top-right, not in the legend
     int  mcols[]    = { kBlack, kP10Red, kP10Blue, kP10Green, kP10Violet, kP10Orange, kP10Cyan, kP10Brown,
@@ -2154,11 +2359,11 @@ void drawRateVsEffOverlay(std::vector<TGraph*> graphs,
     // which happens if the rate floor is raised above it or every curve stays below it.
     TLine tdr;
     const double xLo = xmin * 0.8, xHi = std::min(xmax * 1.2, 1.05);
-    if (kTDRRateHz > (minRateHz > 0.0 ? minRateHz : 0.0) && kTDRRateHz < ymax * 3.0) {
+    if (lineRateHz > (minRateHz > 0.0 ? minRateHz : 0.0) && lineRateHz < ymax * 3.0) {
         tdr.SetLineColor(kGray+2);
         tdr.SetLineStyle(2);
         tdr.SetLineWidth(2);
-        tdr.DrawLine(xLo, kTDRRateHz, xHi, kTDRRateHz);
+        tdr.DrawLine(xLo, lineRateHz, xHi, lineRateHz);
     }
 
     gPad->Modified(); gPad->Update();
@@ -2261,10 +2466,14 @@ void plotSKThresholds(const std::string& sigPath, const std::string& backPath,
     etaSig->SetBranchAddress("Et",  &etaSigEt);
     etaBack->SetBranchAddress("Et", &etaBackEt);
 
+    // Background slices normalized to the sum of weights of the events actually read (GEP-only migration)
+    const std::array<double, 10> bkgWeightRescale = backgroundWeightRescaleByJZSlice(evtBack);
     std::vector<double>* eventWeightsValuesBack = nullptr;
     bool passHSTPValuesBack = true;
+    int sampleJZSliceBack = -1;
     evtBack->SetBranchAddress("eventWeights", &eventWeightsValuesBack);
     evtBack->SetBranchAddress("passHSTP",     &passHSTPValuesBack);
+    evtBack->SetBranchAddress("sampleJZSlice", &sampleJZSliceBack);
 
     // All addresses for this function are set — prune before the loops below. This is the pass
     // that gains most from it: the SK/EtaSK trees are the full per-event tower collections and
@@ -2324,7 +2533,7 @@ void plotSKThresholds(const std::string& sigPath, const std::string& backPath,
         }
         evtBack->GetEntry(i);
         if (applyHSTPFilter && !passHSTPValuesBack) continue;
-        double w = eventWeightsValuesBack->at(0);
+        double w = rescaledBackgroundWeight(eventWeightsValuesBack->at(0), bkgWeightRescale, sampleJZSliceBack);
         skBack->GetEntry(i);
         etaBack->GetEntry(i);
         double tSK    = minPositive(skBackEt);
@@ -2354,6 +2563,164 @@ void plotSKThresholds(const std::string& sigPath, const std::string& backPath,
     sigF->Close(); backF->Close();
 }
 
+// =====================================================================================
+// ===                     MET significance S = MET / sqrt(SumET)                       ===
+// =====================================================================================
+// Scanned like a MET threshold in analyze_files and overlaid on the same algorithm's MET scan:
+// resim gFEX JwoJ (gSumET), GEP Jet (SumJetET), Tower (SumTowerET), Total (SumET).
+const bool   fill_met_significance_ = true;
+const int    n_metsig_types_    = 4;
+const int    metsig_gfex_type_  = 0;
+const int    metsig_jet_type_   = 1;
+const int    metsig_tower_type_ = 2;   // dropped for OR configs
+const int    metsig_total_type_ = 3;
+const char*  metsig_type_short_[n_metsig_types_] = { "gFEX_JwoJ", "JetMET", "TowerMET", "TotalMET" };
+const char*  metsig_met_label_[n_metsig_types_]  = { "gFEX JwoJ MET", "GEP Jet MET", "GEP Tower MET", "GEP Total MET" };
+const int    n_metsig_bins_        = 4000;   // 0.01 sqrt(GeV), for thresholds
+const double metsig_max_           = 40.0;   // [sqrt(GeV)]; larger S goes in the last bin
+const int    metsig_rate_rebin_    = 10;     // 0.1 sqrt(GeV) points on rate / rate-vs-eff curves
+const int    metsig_dist_max_bins_ = 80;     // distributions: bins merged until at most this many show
+const double metsig_total_sumet_cap_gev_ = 2048.0;    // 13-bit Total SumET, as sumet_tob_max_gev_
+const double metsig_total_sumet_sat_gev_ = 2047.75;   // all-ones 13-bit SumET, as sumet_tob_sat_gev_
+// Thresholds / efficiencies tabulated at every rate; turn-ons and the rate-vs-eff line at 80 kHz
+const int    n_metsig_rates_ = 4;
+const double metsig_rates_hz_[n_metsig_rates_]   = { 20e3, 40e3, 60e3, 80e3 };
+const char*  metsig_rate_names_[n_metsig_rates_] = { "20kHz", "40kHz", "60kHz", "80kHz" };
+const int    metsig_turnon_rate_idx_ = 3;   // 80 kHz
+
+// MET / sqrt(SumET) [sqrt(GeV)]; 0 when either is <= 0 (no objects, or the gFEX -1 MeV no-TOB reset)
+double metSignificance(double met, double sumET) {
+    return (met > 0.0 && sumET > 0.0) ? met / std::sqrt(sumET) : 0.0;
+}
+
+std::string metSigLabel(int t) { return std::string(metsig_met_label_[t]) + "/#sqrt{#Sigma E_{T}}"; }
+
+// Turn-on legend entry; k = 0 MET [GeV], 1 S [sqrt(GeV)]
+std::string metSigEffLabel(const std::string& lbl, int k, double thr, double eff) {
+    return std::string(k ? Form("%s (thr=%.2f #sqrt{GeV}) [#varepsilon_{int}=%.3f]", lbl.c_str(), thr, eff)
+                         : Form("%s (thr=%.1f GeV) [#varepsilon_{int}=%.3f]",        lbl.c_str(), thr, eff));
+}
+
+// Highest S threshold any curve keeps above the rate floor, rounded up to 1 sqrt(GeV)
+double metSigRateXMax(const std::vector<TH1F*>& backs) {
+    double xMax = 1.0;
+    for (TH1F* h : backs) {
+        const int n = h->GetNbinsX();
+        for (int b = n; b >= 1; --b)
+            if (h->Integral(b, n) >= kRateVsThrMinRateHz) { xMax = std::max(xMax, h->GetBinLowEdge(b + 1)); break; }
+    }
+    return std::min(metsig_max_, std::ceil(1.1 * xMax));
+}
+
+// Upper edge of the last filled bin over all histograms, rounded up to 1 sqrt(GeV)
+double metSigDistXMax(const std::vector<TH1F*>& hs) {
+    double xMax = 1.0;
+    for (TH1F* h : hs)
+        for (int b = h->GetNbinsX(); b >= 1; --b)
+            if (h->GetBinContent(b) > 0.0) { xMax = std::max(xMax, h->GetBinLowEdge(b + 1)); break; }
+    return std::min(metsig_max_, std::ceil(xMax));
+}
+
+// Detached copy with bins merged by rebin
+TH1F* metSigRebinnedClone(TH1F* h, int rebin, const std::string& suffix) {
+    TH1F* c = (TH1F*)h->Clone((std::string(h->GetName()) + suffix).c_str());
+    c->SetDirectory(nullptr);
+    if (rebin > 1) c->Rebin(rebin);
+    return c;
+}
+
+// Distribution copy shown over [0, xMax], bins merged until at most metsig_dist_max_bins_ show
+TH1F* metSigDistClone(TH1F* h, double xMax, const std::string& suffix) {
+    int rebin = 1;
+    for (int r : { 1, 2, 4, 5, 10, 20, 25, 40, 50, 100 }) {   // divisors of n_metsig_bins_
+        rebin = r;
+        if (xMax / (h->GetBinWidth(1) * r) <= metsig_dist_max_bins_) break;
+    }
+    TH1F* c = metSigRebinnedClone(h, rebin, suffix);
+    c->GetXaxis()->SetRangeUser(0.0, xMax - 1e-6);
+    return c;
+}
+
+// Rate vs efficiency from rebinned copies; MakeRateVsEff's histograms are freed
+TGraph* metSigRateVsEff(TH1F* sig, TH1F* backRate, int rebin) {
+    TH1F* s = metSigRebinnedClone(sig,      rebin, "_rve");
+    TH1F* b = metSigRebinnedClone(backRate, rebin, "_rve");
+    RateEffOut o = MakeRateVsEff(s, b);
+    delete o.hEff_vsThr; delete o.hRate_vsThr;
+    delete s; delete b;
+    return o.gRate_vsEff;
+}
+
+// Unit-normalized signal vs background, log y; drawOverlay with sqrt(GeV) bins
+void drawMETSigOverlay(TH1F* sig, TH1F* back, const std::string& xLabel, const std::string& outputPath) {
+    normalizeHist(sig);
+    normalizeHist(back);
+    sig->SetLineColor(kP10Red);   sig->SetLineWidth(2);
+    back->SetLineColor(kP10Blue); back->SetLineWidth(2);
+    sig->GetXaxis()->SetTitle(xLabel.c_str());
+    sig->GetYaxis()->SetTitle(Form("Fraction of Events / %.3g #sqrt{GeV}", sig->GetBinWidth(1)));
+    sig->SetMaximum(std::max(sig->GetMaximum(), back->GetMaximum()) * 5.0);
+    sig->SetMinimum(1e-8);
+    TCanvas c("cMETSig", "", 700, 600);
+    gPad->SetLeftMargin(0.14); gPad->SetBottomMargin(0.14); gPad->SetTicks(1, 1);
+    gPad->SetLogy();
+    sig->Draw("HIST");
+    back->Draw("HIST SAME");
+    TLegend leg(0.55, 0.72, 0.88, 0.84);
+    leg.SetBorderSize(0); leg.SetFillStyle(0); leg.SetTextSize(0.04);
+    leg.AddEntry(sig,  "Signal",     "l");
+    leg.AddEntry(back, "Background", "l");
+    leg.Draw();
+    c.cd(); DrawATLASLabel(); c.SaveAs(outputPath.c_str());
+}
+
+// --- MET OR S and MET AND S: 2D (MET threshold, S threshold) scans per algorithm ---
+// Pass = MET >= low edge of MET bin ix (OR / AND) S >= low edge of S bin iy; frontier = best efficiency per rate
+const bool   scan_met_or_and_metsig_ = true;
+const int    n_metsig2d_met_bins_ = 200;     // 2 GeV
+const double metsig2d_met_max_    = 400.0;   // [GeV]; larger MET goes in the last bin
+const int    n_metsig2d_s_bins_   = 400;     // 0.1 sqrt(GeV) to metsig_max_
+const int    n_metsig_combs_ = 2;            // [0] OR, [1] AND
+const char*  metsig_comb_short_[n_metsig_combs_] = { "OR", "AND" };
+
+std::string metSigCombLabel(int t, int c) {
+    return std::string(metsig_met_label_[t]) + (c ? " AND " : " OR ") + "MET/#sqrt{#Sigma E_{T}}";
+}
+
+// Turn-on legend entry at the best (MET, S) thresholds
+std::string metSigCombEffLabel(int t, int c, double thrMET, double thrS, double eff) {
+    return std::string(Form("%s (thr=%.0f GeV, %.1f #sqrt{GeV}) [#varepsilon_{int}=%.3f]",
+                            metSigCombLabel(t, c).c_str(), thrMET, thrS, eff));
+}
+
+// OR counterpart of the 2D MakeRateVsEff_ScanRMin (which is the AND scan): all events minus those below both thresholds
+RateEff2DOut metSigMakeRateVsEffOR(TH2* hSig, TH2* hBkg) {
+    const int nx = hSig->GetNbinsX(), ny = hSig->GetNbinsY();
+    // low[ix][iy] = sum over bins x < ix, y < iy
+    std::vector<std::vector<double>> lowSig(nx + 1, std::vector<double>(ny + 1, 0.0));
+    std::vector<std::vector<double>> lowBkg = lowSig, lowVar = lowSig;
+    double totVar = 0.0;
+    for (int ix = 1; ix <= nx; ++ix)
+        for (int iy = 1; iy <= ny; ++iy) totVar += std::pow(hBkg->GetBinError(ix, iy), 2);
+    for (int ix = 2; ix <= nx; ++ix)
+        for (int iy = 2; iy <= ny; ++iy) {
+            const double e = hBkg->GetBinError(ix - 1, iy - 1);
+            lowSig[ix][iy] = hSig->GetBinContent(ix - 1, iy - 1) + lowSig[ix - 1][iy] + lowSig[ix][iy - 1] - lowSig[ix - 1][iy - 1];
+            lowBkg[ix][iy] = hBkg->GetBinContent(ix - 1, iy - 1) + lowBkg[ix - 1][iy] + lowBkg[ix][iy - 1] - lowBkg[ix - 1][iy - 1];
+            lowVar[ix][iy] = e * e + lowVar[ix - 1][iy] + lowVar[ix][iy - 1] - lowVar[ix - 1][iy - 1];
+        }
+    const double totSig = hSig->Integral(1, nx, 1, ny), totBkg = hBkg->Integral(1, nx, 1, ny);
+    TH2F* hEff  = MakeTH2Like(Form("%s_effOR",  hSig->GetName()), "", hSig->GetXaxis(), hSig->GetYaxis());
+    TH2F* hRate = MakeTH2Like(Form("%s_rateOR", hBkg->GetName()), "", hBkg->GetXaxis(), hBkg->GetYaxis());
+    for (int ix = 1; ix <= nx; ++ix)
+        for (int iy = 1; iy <= ny; ++iy) {
+            hEff->SetBinContent(ix, iy, totSig > 0.0 ? (totSig - lowSig[ix][iy]) / totSig : 0.0);
+            hRate->SetBinContent(ix, iy, std::max(0.0, totBkg - lowBkg[ix][iy]));
+            hRate->SetBinError(ix, iy, std::sqrt(std::max(0.0, totVar - lowVar[ix][iy])));
+        }
+    return { hEff, hRate, nullptr };
+}
+
 // -----------------------------------------------------------------------
 // Each signal/background entry is a pair: .first = HERNTupler input ntuple,
 // .second = MET emulator output (contains metTree + emulEventInfoTree only).
@@ -2362,12 +2729,15 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                    std::vector<std::string> labels,
                    std::string outputDir,
                    std::string signalName = "", std::string overlayDir = "multiFileOverlays/multiFileOverlay_MET/",
-                   std::vector<std::string> signalNames = {}) {
+                   std::vector<std::string> signalNames = {},
+                   std::vector<std::pair<std::string, std::string>> metTypePerFile = {}) {
     // signalName    : process name for the multi-file overlays (all configs), drawn in the
     //                 top-right label strip. Background-only overlays override it to "QCD dijet".
     // signalNames   : optional per-file legend headers (parallel to signalFiles/labels);
     //                 lets one analyze_files call mix signal processes (e.g. ZvvHbb,
     //                 ttbar semilep, ttbar dilep). When empty or short, falls back to signalName.
+    // metTypePerFile: optional {MET type ("JetMET"/"TowerMET"/"TotalMET", "" = leave the file out), legend label}
+    //                 per file (parallel to labels) -> one rate-vs-eff + 80 kHz turn-on overlay, one chosen type per config.
 
     gSystem->mkdir(outputDir.c_str(), true);
 
@@ -2415,6 +2785,8 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
     std::vector<double> thr_GEPJwoJMET_80kHz_vec, thr_GEPJwoJMET_60kHz_vec;
     // True once any file in this run turned out to carry GEP JwoJ MET.
     bool anyGEPJwoJ = false;
+    // Per-file hasGEPJwoJ, parallel to labels; picks JwoJ or Total MET for the combined overlay
+    std::vector<bool> fileHasGEPJwoJ_vec;
 
     std::vector<TH1F*> sig_h_TotalMET_vec,  back_h_TotalMET_vec;
     std::vector<TH1F*> sig_h_TotalMETX_vec, back_h_TotalMETX_vec;
@@ -2430,6 +2802,9 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
     std::vector<TH1F*> sig_h_jMET_vec,      back_h_jMET_vec;
     std::vector<TH1F*> sig_h_metTruthNonInt_vec, back_h_metTruthNonInt_vec;
     std::vector<TH1F*> sig_h_metTruthCalo_vec,   back_h_metTruthCalo_vec; // |MET_Truth["Int"]| = truth calo MET
+    std::vector<TH1F*> sig_h_metTruthCaloX_vec,  back_h_metTruthCaloX_vec; // -MET_Truth["Int"] x/y
+    std::vector<TH1F*> sig_h_metTruthCaloY_vec,  back_h_metTruthCaloY_vec;
+    bool anyTruthCaloXY = false;
 
     // Weighted background histograms for rate vs threshold
     std::vector<TH1F*> back_hw_SumJetET_vec;   // H_T
@@ -2559,6 +2934,15 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
     bool hasSumJetET   = false;
     bool hasSumTowerET = false;
 
+    // MET significance per file for the multi-file overlays, [type][0 = MET, 1 = S]; nullptr where the type is off.
+    // Parallel to metSigMfLabels, not labels (skipped files leave no entry).
+    std::vector<std::string> metSigMfLabels;
+    std::vector<TGraph*>     metSigMfRVE[n_metsig_types_][2];
+    std::vector<TH1F*>       metSigMfEff[n_metsig_types_][2], metSigMfRate[n_metsig_types_];
+    std::vector<double>      metSigMfThr[n_metsig_types_][2], metSigMfSigEff[n_metsig_types_][2];   // turn-on rate
+    std::vector<TGraph*>      metSigMfFront[n_metsig_types_][n_metsig_combs_];   // MET OR / AND S frontiers
+    std::vector<BestThresh2D> metSigMfComb[n_metsig_types_][n_metsig_combs_];    // best (MET, S) at the turn-on rate
+
     for (unsigned int fileIt = 0; fileIt < signalFiles.size(); fileIt++) {
         std::cout << "Processing file " << fileIt << ": " << labels[fileIt] << "\n";
         // HERNTupler input ntuples: provide all upstream trees (gFEX MET, truth, gepCellsTowers jets, etc.)
@@ -2602,6 +2986,22 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
         // TTree* coreEMPFlowTreeBack     = (TTree*)backF->Get("metCoreAntiKt4EMPFlowTree");
         TTree* eventInfoTreeBack       = (TTree*)backF->Get("eventInfoTree");
 
+        // Emulation and input ntuple are read in lockstep by entry index, so their event counts must match
+        auto warnEntryMismatch = [](TTree* emu, TTree* in, const std::string& what,
+                                    const std::string& emuPath, const std::string& inPath) {
+            if (!emu || !in) return;
+            const Long64_t nEmu = emu->GetEntries(), nIn = in->GetEntries();
+            if (nEmu == nIn) return;
+            std::cout << "  WARNING: " << what << " event count mismatch — emulation metTree has " << nEmu
+                      << ", input metTruthTree has " << nIn << " (diff " << (nEmu - nIn) << ")\n"
+                      << "    emulation: " << emuPath << "\n"
+                      << "    input:     " << inPath << "\n" << std::flush;
+        };
+        warnEntryMismatch(metTreeSig,  metTruthTreeSig,  "signal",
+                          signalFiles[fileIt].second,     signalFiles[fileIt].first);
+        warnEntryMismatch(metTreeBack, metTruthTreeBack, "background",
+                          backgroundFiles[fileIt].second, backgroundFiles[fileIt].first);
+
         // --- Resimulated gFEX MET trees (only present in resim ntuples) ---
         TTree* gFexMETJwoJSimTreeSig      = (TTree*)sigF->Get("gFexMETJwoJSimTree");
         TTree* gFexMETJwoJSimTreeBack     = (TTree*)backF->Get("gFexMETJwoJSimTree");
@@ -2615,6 +3015,11 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                              (gFexMETNoiseCutSimTreeBack != nullptr) &&
                              (gFexMETRmsSimTreeSig       != nullptr) &&
                              (gFexMETRmsSimTreeBack      != nullptr);
+        // AOD (non-resim) gFEX MET was dropped with the GEP-only migration: the AOD-vs-Sim blocks
+        // run only when both are present (older ntuples)
+        const bool hasGFexAODvsSim = hasGFexSimMET && gFexMETTreeSig && gFexMETTreeBack
+                                  && gFexMETNoiseCutTreeSig && gFexMETNoiseCutTreeBack
+                                  && gFexMETRmsTreeSig && gFexMETRmsTreeBack;
         if (hasGFexSimMET)
             std::cout << "  Resimulated gFEX MET trees found\n";
         else
@@ -2625,7 +3030,12 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                           (labels[fileIt].find("SK")   != std::string::npos);
         // Tower MET is meaningless when Overlap Removal is on — drop it from GEP algo-comparison plots.
         bool hasOverlapRemoval = signalFiles[fileIt].second.find("_OR_") != std::string::npos;
-        const std::string wtaConeJetsTreeName = wtaConeCellsTowersJetsTreeName(isSKConfig ? "SK" : "");
+        // Calibrated or uncalibrated jet production, from the emulator output's directory
+        const bool pairCalibratedJets = metEmuUsesCalibratedJets(signalFiles[fileIt].second);
+        if (metEmuUsesCalibratedJets(backgroundFiles[fileIt].second) != pairCalibratedJets)
+            std::cout << "  WARNING: signal and background emulation use different jet calibrations\n";
+        std::cout << "  Jet calibration: " << (pairCalibratedJets ? "calibrated" : "uncalibrated") << "\n";
+        const std::string wtaConeJetsTreeName = wtaConeCellsTowersJetsTreeName(isSKConfig ? "SK" : "", pairCalibratedJets);
         TTree* gepWTAConeCellsTowersJetsTreeSig  = (TTree*)sigF->Get(wtaConeJetsTreeName.c_str());
         TTree* gepWTAConeCellsTowersJetsTreeBack = (TTree*)backF->Get(wtaConeJetsTreeName.c_str());
         bool hasWTAConeJets = (gepWTAConeCellsTowersJetsTreeSig  != nullptr) &&
@@ -2663,8 +3073,10 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                                  (signalFiles[fileIt].second.find("Zmumu") != std::string::npos);
         const bool hasDimuonBranch = (eventInfoTreeSig != nullptr) &&
                                      (eventInfoTreeSig->GetBranch("dimuonPt") != nullptr);
-        const bool isZmumuSample = isZmumuName && hasDimuonBranch;
-        if (isZmumuName && !hasDimuonBranch)
+        const bool isZmumuSample = isZmumuName && hasDimuonBranch && run_zmumu_dimuon_turnons_;
+        if (isZmumuName && !run_zmumu_dimuon_turnons_)
+            std::cout << "  Z->mumu sample — dimuon p_{T} turn-ons disabled (run_zmumu_dimuon_turnons_)\n";
+        else if (isZmumuName && !hasDimuonBranch)
             std::cout << "  Z->mumu sample but no dimuonPt branch — dimuon p_{T} turn-ons skipped\n";
         else if (isZmumuSample)
             std::cout << "  Z->mumu sample — dimuon p_{T} turn-ons enabled\n";
@@ -2794,7 +3206,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
         double back_gMET_NCAOD = 0.0, back_gSumET_NCAOD = 0.0;
         double sig_gMET_RmsAOD = 0.0, sig_gSumET_RmsAOD = 0.0;
         double back_gMET_RmsAOD = 0.0, back_gSumET_RmsAOD = 0.0;
-        if (hasGFexSimMET) {
+        if (hasGFexAODvsSim) {
             gFexMETTreeSig->SetBranchAddress("gMET",   &sig_gMET_JwoJAOD);
             gFexMETTreeSig->SetBranchAddress("gSumET", &sig_gSumET_JwoJAOD);
             gFexMETTreeBack->SetBranchAddress("gMET",   &back_gMET_JwoJAOD);
@@ -2858,6 +3270,8 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
         std::vector<double>* eventWeightsValuesBack = nullptr;
         int sampleJZSliceBack = -1;
         bool passHSTPValuesBack = true;
+        // Background slices normalized to the sum of weights of the events actually read (GEP-only migration)
+        const std::array<double, 10> bkgWeightRescale = backgroundWeightRescaleByJZSlice(eventInfoTreeBack);
         eventInfoTreeBack->SetBranchAddress("eventWeights",  &eventWeightsValuesBack);
         eventInfoTreeBack->SetBranchAddress("sampleJZSlice", &sampleJZSliceBack);
         eventInfoTreeBack->SetBranchAddress("passHSTP",      &passHSTPValuesBack);
@@ -2881,6 +3295,16 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                                                 rateVsMuUseAverageMu ? &averageMuBack : &actualMuBack);
         else
             std::cout << "  " << muBranchName << " branch not found — rate vs pileup plots skipped\n";
+
+        // Bunch-train position, same guard as mu.
+        int distFrontBunchTrainBack = -1;
+        const bool hasTrainPos = fillRateVsTrainPos
+                              && (eventInfoTreeBack->GetBranch("distFrontBunchTrain") != nullptr);
+        if (hasTrainPos)
+            eventInfoTreeBack->SetBranchAddress("distFrontBunchTrain", &distFrontBunchTrainBack);
+        else if (fillRateVsTrainPos)
+            std::cout << "  distFrontBunchTrain branch not found — rate vs train position plots skipped\n";
+        Long64_t nTrainPosUnknown = 0, nTrainPosOutside = 0;
 
         // --- Branch variables: WTA-cone GEP jets (optional) ---
         std::vector<double>* gepWTAConeCellsTowersJetsEtValuesSig          = nullptr;
@@ -2973,8 +3397,8 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
         bool hasObjectMultiplicity  = false;
         if (fillObjectMultiplicity) {
             for (int iV = 0; iV < nPUSup; ++iV) {
-                const std::string jetTreeName =
-                    std::string("gepWTAConeCellsTowers") + puSupTreeTag[iV] + "JetsTree";
+                // *CalibJetsTree for calibrated-jet pairs, so the thresholds match the emulator's jetEt cut
+                const std::string jetTreeName = wtaConeCellsTowersJetsTreeName(puSupTreeTag[iV], pairCalibratedJets);
                 const std::string towerTreeName =
                     std::string("gepCellsTowers") + puSupTreeTag[iV] + "Tree";
                 multJetTreeSig[iV]    = (TTree*)sigF->Get(jetTreeName.c_str());
@@ -3101,6 +3525,17 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             eventInfoTreeSig->SetBranchAddress("dimuonMass",  &sig_dimuonMass);
             eventInfoTreeSig->SetBranchAddress("nTruthMuons", &sig_nTruthMuons);
         }
+
+        // --- Branch variables: signal bunch-train position (all BX vs train bulk) ---
+        int distFrontBunchTrainSig = -1;
+        const bool hasTrainBulk = compare_train_bulk_ && hasTrainPos && eventInfoTreeSig
+                               && (eventInfoTreeSig->GetBranch("distFrontBunchTrain") != nullptr);
+        if (hasTrainBulk)
+            eventInfoTreeSig->SetBranchAddress("distFrontBunchTrain", &distFrontBunchTrainSig);
+        else if (compare_train_bulk_)
+            std::cout << "  distFrontBunchTrain missing on signal or background (or fillRateVsTrainPos off)"
+                      << " — all BX vs BX " << train_bulk_min_ << "-" << train_bulk_max_ << " comparison skipped\n";
+        auto inTrainBulk = [](int pos) { return pos >= train_bulk_min_ && pos <= train_bulk_max_; };
 
         // --- Prune branches this macro never reads ---
         // Every SetBranchAddress for this file pair has now been issued, and the first GetEntry is
@@ -3832,6 +4267,62 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             }
         }
 
+        // Rate vs bunch-train position: same denominator / numerator scheme as rate vs mu.
+        TH1F* back_hw_trainPos_all = new TH1F(("back_hw_trainPos_all_"+tag).c_str(),
+                                              "Background train-position spectrum;Distance from train front [BCID];Weighted events",
+                                              nTrainPosBins, trainPosAxisMin, trainPosAxisMax);
+        back_hw_trainPos_all->SetDirectory(0);
+        back_hw_trainPos_all->Sumw2();
+        TH1F* back_hw_trainPos_pass[nMETTypes][nRateVsMuThr];
+        for (int iA = 0; iA < nMETTypes; ++iA) {
+            for (int iT = 0; iT < nRateVsMuThr; ++iT) {
+                back_hw_trainPos_pass[iA][iT] = new TH1F(
+                    (std::string("back_hw_trainPos_pass_") + metTypeShort[iA] + "_"
+                     + rateVsMuThrName[iT] + "_" + tag).c_str(),
+                    "", nTrainPosBins, trainPosAxisMin, trainPosAxisMax);
+                back_hw_trainPos_pass[iA][iT]->SetDirectory(0);
+                back_hw_trainPos_pass[iA][iT]->Sumw2();
+            }
+        }
+        // Unweighted: event-level correlation of the sampled population, independent of MET.
+        TH2F* back_h2_trainPos_mu = new TH2F(("back_h2_trainPos_mu_"+tag).c_str(), "",
+                                             nTrainPosBins, trainPosAxisMin, trainPosAxisMax,
+                                             nMuBins, muAxisMin, muAxisMax);
+        back_h2_trainPos_mu->SetDirectory(0);
+        // Rate vs threshold per train-position interval: weighted MET spectrum per type per interval.
+        TH1F* back_hw_trainPosInterval_met[nMETTypes][n_train_pos_intervals_];
+        for (int iA = 0; iA < nMETTypes; ++iA) {
+            for (int iP = 0; iP < n_train_pos_intervals_; ++iP) {
+                back_hw_trainPosInterval_met[iA][iP] = new TH1F(
+                    (std::string("back_hw_trainPosInterval_met_") + metTypeShort[iA] + "_"
+                     + std::to_string(iP) + "_" + tag).c_str(),
+                    "", nMETBins, metBinEdges);
+                back_hw_trainPosInterval_met[iA][iP]->SetDirectory(0);
+                back_hw_trainPosInterval_met[iA][iP]->Sumw2();
+            }
+        }
+        Long64_t nTrainPosPastIntervals = 0;
+
+        // All BX vs train bulk: train-bulk MET spectra (signal, weighted background) and 80 kHz turn-on.
+        TH1F* back_hw_trainBulk_met[nMETTypes];
+        TH1F* sig_h_trainBulk_met[nMETTypes];
+        TH1F* h_turnOn_num_trainBulk_80kHz[nMETTypes];
+        for (int iA = 0; iA < nMETTypes; ++iA) {
+            const std::string sfx = std::string(metTypeShort[iA]) + "_" + tag;
+            back_hw_trainBulk_met[iA] = new TH1F(("back_hw_trainBulk_met_" + sfx).c_str(), "", nMETBins, metBinEdges);
+            sig_h_trainBulk_met[iA]   = new TH1F(("sig_h_trainBulk_met_"   + sfx).c_str(), "", nMETBins, metBinEdges);
+            h_turnOn_num_trainBulk_80kHz[iA] = new TH1F(("h_turnOn_num_trainBulk_80kHz_" + sfx).c_str(), "",
+                                                        nTurnOnBins, turnOnBinEdges);
+            for (TH1F* h : { back_hw_trainBulk_met[iA], sig_h_trainBulk_met[iA], h_turnOn_num_trainBulk_80kHz[iA] })
+                h->SetDirectory(0);
+            back_hw_trainBulk_met[iA]->Sumw2();
+        }
+        TH1F* h_turnOn_denom_trainBulk = new TH1F(("h_turnOn_denom_trainBulk_" + tag).c_str(), "",
+                                                  nTurnOnBins, turnOnBinEdges);
+        h_turnOn_denom_trainBulk->SetDirectory(0);
+        std::vector<char> sigInTrainBulk(hasTrainBulk ? metTreeSig->GetEntries() : 0, 0);   // per signal entry
+        Long64_t nTrainBulkBack = 0;
+
         // Per-JZ-slice MET histograms for background (gFEX MET, GEP Jet MET, GEP Tower MET)
         TH1F* back_h_gMET_jz[nJZSlices_];
         TH1F* back_h_gMET_NC_jz[nJZSlices_];
@@ -3923,6 +4414,84 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             return v >= xmax ? xmax - 1e-9 : v;
         };
 
+        // --- MET significance S = MET / sqrt(SumET): S histograms here, MET reuses the histograms above ---
+        bool metSigOn[n_metsig_types_] = {};
+        metSigOn[metsig_gfex_type_]  = fill_met_significance_ && hasGFexSimMET;   // resim gFEX only
+        metSigOn[metsig_jet_type_]   = fill_met_significance_ && hasSumJetET;
+        metSigOn[metsig_tower_type_] = fill_met_significance_ && hasSumTowerET && !hasOverlapRemoval;
+        metSigOn[metsig_total_type_] = fill_met_significance_;
+        const bool metSigTotSatOn = hasSumJetET && hasSumTowerET;
+        if (fill_met_significance_ && !hasGFexSimMET)
+            std::cout << "  [METSig] no resim gFEX trees — gFEX JwoJ MET significance skipped\n";
+        if (fill_met_significance_ && useBinomialRates)
+            std::cout << "  [METSig] MET significance rates are collision rates (useBinomialRates not applied)\n";
+        TH1F*    sigH_metSig[n_metsig_types_]   = {};
+        TH1F*    backHW_metSig[n_metsig_types_] = {};
+        TH1F*    hTurnOnNum_metSig[n_metsig_types_][2] = {};   // [type][0 = MET, 1 = S], turn-on rate
+        Long64_t nPass_metSig[n_metsig_types_][2][n_metsig_rates_] = {};
+        double   thr_metSig[n_metsig_types_][2][n_metsig_rates_]   = {};
+        double   wAll_metSig[2] = {}, wZeroSum_metSig[2][n_metsig_types_] = {}, wCapped_metSig[2][n_metsig_types_] = {};
+        for (int t = 0; t < n_metsig_types_; ++t) {
+            if (!metSigOn[t]) continue;
+            sigH_metSig[t]   = new TH1F(Form("sig_h_METSig_%s_%s",   metsig_type_short_[t], tag.c_str()), "", n_metsig_bins_, 0.0, metsig_max_);
+            backHW_metSig[t] = new TH1F(Form("back_hw_METSig_%s_%s", metsig_type_short_[t], tag.c_str()), "", n_metsig_bins_, 0.0, metsig_max_);
+            sigH_metSig[t]->SetDirectory(nullptr);
+            backHW_metSig[t]->SetDirectory(nullptr);
+            backHW_metSig[t]->Sumw2();
+            for (int k = 0; k < 2; ++k) {
+                hTurnOnNum_metSig[t][k] = new TH1F(Form("h_turnOn_num_METSig_%s_%s_%s", metsig_type_short_[t], k ? "S" : "MET", tag.c_str()),
+                                                   "", nTurnOnBins, turnOnBinEdges);
+                hTurnOnNum_metSig[t][k]->SetDirectory(nullptr);
+            }
+        }
+        // Per-event [type][0 = MET, 1 = S] of sample s (0 signal, 1 background), after the gFEX SumET scaling;
+        // w > 0 also tallies S forced to 0 (MET > 0, SumET <= 0) and S past the axis
+        double val_metSig[n_metsig_types_][2] = {};
+        auto metSigValues = [&](int s, double w) {
+            const double met[n_metsig_types_] = { s ? back_gMET : sig_gMET, s ? back_JetMet : sig_JetMet,
+                                                  s ? back_TowerMet : sig_TowerMet, s ? back_TotalMET : sig_TotalMET };
+            const double twr = s ? back_SumTowerET : sig_SumTowerET;
+            const double jet = s ? back_SumJetET   : sig_SumJetET;
+            const bool totSat = metSigTotSatOn && twr + jet >= metsig_total_sumet_cap_gev_;   // 13-bit Total SumET, as sumETValues
+            const double sum[n_metsig_types_] = { s ? back_gSumET : sig_gSumET, jet, twr,
+                                                  totSat ? metsig_total_sumet_sat_gev_ : (s ? back_SumET : sig_SumET) };
+            wAll_metSig[s] += w;
+            for (int t = 0; t < n_metsig_types_; ++t) {
+                if (!metSigOn[t]) continue;
+                val_metSig[t][0] = met[t];
+                val_metSig[t][1] = metSignificance(met[t], sum[t]);
+                if (met[t] > 0.0 && sum[t] <= 0.0)   wZeroSum_metSig[s][t] += w;
+                if (val_metSig[t][1] >= metsig_max_) wCapped_metSig[s][t]  += w;
+            }
+        };
+        auto clampMetSig = [](double x) { return std::min(std::max(x, 0.0), metsig_max_ - 1e-9); };
+        // MET OR / AND S scans: (MET, S) per event; [type][comb] surfaces, best thresholds per rate, (ix, iy) at the turn-on rate
+        TH2F*        sigH2_metSig[n_metsig_types_]   = {};
+        TH2F*        backHW2_metSig[n_metsig_types_] = {};
+        RateEff2DOut out2D_metSigComb[n_metsig_types_][n_metsig_combs_] = {};
+        BestThresh2D best_metSigComb[n_metsig_types_][n_metsig_combs_][n_metsig_rates_] = {};
+        int          bestBin_metSigComb[n_metsig_types_][n_metsig_combs_][2] = {};
+        TH1F*        hTurnOnNum_metSigComb[n_metsig_types_][n_metsig_combs_] = {};
+        for (int t = 0; t < n_metsig_types_; ++t) {
+            if (!metSigOn[t] || !scan_met_or_and_metsig_) continue;
+            sigH2_metSig[t]   = new TH2F(Form("sig_h2_METvsMETSig_%s_%s",   metsig_type_short_[t], tag.c_str()), "",
+                                         n_metsig2d_met_bins_, 0.0, metsig2d_met_max_, n_metsig2d_s_bins_, 0.0, metsig_max_);
+            backHW2_metSig[t] = new TH2F(Form("back_hw2_METvsMETSig_%s_%s", metsig_type_short_[t], tag.c_str()), "",
+                                         n_metsig2d_met_bins_, 0.0, metsig2d_met_max_, n_metsig2d_s_bins_, 0.0, metsig_max_);
+            sigH2_metSig[t]->SetDirectory(nullptr);
+            backHW2_metSig[t]->SetDirectory(nullptr);
+            backHW2_metSig[t]->Sumw2();
+            for (int c = 0; c < n_metsig_combs_; ++c) {
+                hTurnOnNum_metSigComb[t][c] = new TH1F(Form("h_turnOn_num_METSig_%s_%s_%s", metsig_type_short_[t], metsig_comb_short_[c], tag.c_str()),
+                                                       "", nTurnOnBins, turnOnBinEdges);
+                hTurnOnNum_metSigComb[t][c]->SetDirectory(nullptr);
+            }
+        }
+        auto clampMetSig2DMET = [](double x) { return std::min(std::max(x, 0.0), metsig2d_met_max_ - 1e-9); };
+        auto fillMetSig2D = [&](TH2F* h, int t, double w) {
+            h->Fill(clampMetSig2DMET(val_metSig[t][0]), clampMetSig(val_metSig[t][1]), w);
+        };
+
         // --- Signal event loop ---
         unsigned int nSig = metTreeSig->GetEntries();
         std::cout << "  Signal events: " << nSig << "\n";
@@ -3931,6 +4500,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             gNomJwoJSig->GetEntry(iEvt);   // nominal gFEX (resim when available, else AOD)
             gNomNCSig->GetEntry(iEvt);
             gNomRmsSig->GetEntry(iEvt);
+            if (hasGFexSimMET) { sig_gSumET *= gfex_resim_sumet_scale_; sig_gSumET_NC *= gfex_resim_sumet_scale_; sig_gSumET_Rms *= gfex_resim_sumet_scale_; }
             metTruthTreeSig->GetEntry(iEvt);
             sig_metTruthCaloX = -sig_metTruthCaloX; sig_metTruthCaloY = -sig_metTruthCaloY; // Int -> MET direction
             // coreEMTopoTreeSig->GetEntry(iEvt);
@@ -3953,7 +4523,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             //sig_h_gMETX->Fill(sig_gMETX); sig_h_gMETY->Fill(sig_gMETY);
             //sig_h_gMETX_NC->Fill(sig_gMETX_NC); sig_h_gMETY_NC->Fill(sig_gMETY_NC);
            // sig_h_gMETX_Rms->Fill(sig_gMETX_Rms); sig_h_gMETY_Rms->Fill(sig_gMETY_Rms);
-            if (hasGFexSimMET) {
+            if (hasGFexAODvsSim) {
                 gFexMETTreeSig->GetEntry(iEvt);          // AOD gFEX copies for the AOD-vs-Sim block
                 gFexMETNoiseCutTreeSig->GetEntry(iEvt);
                 gFexMETRmsTreeSig->GetEntry(iEvt);
@@ -4005,6 +4575,30 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             // sig_h_coreEMPFlow_SoftClus_MET->Fill(clampVal(sig_h_coreEMPFlow_SoftClus_MET, sig_coreEMPFlow_SoftClus_MET));
             // sig_h_coreEMPFlow_PVSoftTrk_MET->Fill(clampVal(sig_h_coreEMPFlow_PVSoftTrk_MET, sig_coreEMPFlow_PVSoftTrk_MET));
             h_turnOn_denom->Fill(clampVal(h_turnOn_denom, sig_metTruthCalo));
+            if (fill_met_significance_) {
+                metSigValues(0, 1.0);
+                for (int t = 0; t < n_metsig_types_; ++t)
+                    if (metSigOn[t]) sigH_metSig[t]->Fill(clampMetSig(val_metSig[t][1]));
+                for (int t = 0; t < n_metsig_types_; ++t)
+                    if (sigH2_metSig[t]) fillMetSig2D(sigH2_metSig[t], t, 1.0);
+            }
+
+            // All BX vs train bulk: train-bulk signal spectra and turn-on denominator
+            if (hasTrainBulk) {
+                eventInfoTreeSig->GetEntry(iEvt);
+                if (inTrainBulk(distFrontBunchTrainSig)) {
+                    sigInTrainBulk[iEvt] = 1;
+                    const double sigMETByTypeTrainBulk[nMETTypes] = {
+                        sig_gMET, sig_gMET_NC, sig_gMET_Rms, sig_jMET,
+                        sig_JetMet, sig_TowerMet, sig_TotalMET, sig_GEPJwoJMET
+                    };
+                    for (int iA = 0; iA < nMETTypes; ++iA) {
+                        if (!hasGEPJwoJ && iA == gepJwoJMETTypeIdx) continue;
+                        sig_h_trainBulk_met[iA]->Fill(clampVal(sig_h_trainBulk_met[iA], sigMETByTypeTrainBulk[iA]));
+                    }
+                    h_turnOn_denom_trainBulk->Fill(clampVal(h_turnOn_denom_trainBulk, sig_metTruthCalo));
+                }
+            }
 
             // Calibration / resolution fills (guard against truth = 0 to avoid division by zero)
             if (sig_metTruthCalo > 0.0) {
@@ -4115,7 +4709,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                 }
                 eventInfoTreeBack->GetEntry(iEvt);
                 if (!eventWeightsValuesBack || eventWeightsValuesBack->empty()) continue;
-                const double wTruth = eventWeightsValuesBack->at(0);
+                const double wTruth = rescaledBackgroundWeight(eventWeightsValuesBack->at(0), bkgWeightRescale, sampleJZSliceBack);
                 // Events with no truth jet fill 0, so bin 1 of the cumulative stays the total
                 // event rate — the same convention largeRJetAnalysisAndRates.C uses.
                 double etLeadTruthWZ = 0.0;
@@ -4216,6 +4810,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             gNomJwoJBack->GetEntry(iEvt);   // nominal gFEX (resim when available, else AOD)
             gNomNCBack->GetEntry(iEvt);
             gNomRmsBack->GetEntry(iEvt);
+            if (hasGFexSimMET) { back_gSumET *= gfex_resim_sumet_scale_; back_gSumET_NC *= gfex_resim_sumet_scale_; back_gSumET_Rms *= gfex_resim_sumet_scale_; }
             metTruthTreeBack->GetEntry(iEvt);
             back_metTruthCaloX = -back_metTruthCaloX; back_metTruthCaloY = -back_metTruthCaloY; // Int -> MET direction
             // coreEMTopoTreeBack->GetEntry(iEvt);
@@ -4226,7 +4821,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             // they also see events the filter rejects. Some of those carry an empty
             // eventWeights vector, so read it defensively rather than with at(0).
             const bool haveWeight = (eventWeightsValuesBack && !eventWeightsValuesBack->empty());
-            const double wPre = haveWeight ? eventWeightsValuesBack->at(0) : 0.0;
+            const double wPre = haveWeight ? rescaledBackgroundWeight(eventWeightsValuesBack->at(0), bkgWeightRescale, sampleJZSliceBack) : 0.0;
             if (!haveWeight) dbgNoWeightEvents++;
 
             // Rate bookkeeping — counted before the HSTP filter so the filter's effect is visible.
@@ -4258,7 +4853,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                 back_hw_TowerMET_JZ0->Fill(clampVal(back_hw_TowerMET_JZ0, back_TowerMet),  wJZ0);
                 if (hasGEPJwoJ)
                     back_hw_GEPJwoJMET_JZ0->Fill(clampVal(back_hw_GEPJwoJMET_JZ0, back_GEPJwoJMET), wJZ0);
-                if (hasGFexSimMET) {
+                if (hasGFexAODvsSim) {
                     gFexMETTreeBack->GetEntry(iEvt);
                     gFexMETNoiseCutTreeBack->GetEntry(iEvt);
                     gFexMETRmsTreeBack->GetEntry(iEvt);
@@ -4417,7 +5012,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             }
 
             if (!keepBackgroundEvent(passHSTPValuesBack, sampleJZSliceBack, eventWeightsValuesBack)) continue;
-            double w = eventWeightsValuesBack->at(0);
+            double w = rescaledBackgroundWeight(eventWeightsValuesBack->at(0), bkgWeightRescale, sampleJZSliceBack);
             if (hasNPrimaryVertices && nPrimaryVerticesBack >= 0) {
                 back_h_nPrimaryVertices->Fill(clampVal(back_h_nPrimaryVertices, nPrimaryVerticesBack));
                 back_hw_nPrimaryVertices->Fill(clampVal(back_hw_nPrimaryVertices, nPrimaryVerticesBack), w);
@@ -4459,6 +5054,49 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                     }
                 }
             }
+
+            // --- Rate vs bunch-train position fills ---
+            // Out-of-axis positions are counted and dropped, not clamped, so the axis can be tuned.
+            if (hasTrainPos) {
+                if (distFrontBunchTrainBack < 0) {
+                    ++nTrainPosUnknown;
+                } else if (distFrontBunchTrainBack < trainPosAxisMin || distFrontBunchTrainBack >= trainPosAxisMax) {
+                    ++nTrainPosOutside;
+                } else {
+                    const double trainPos = distFrontBunchTrainBack;
+                    const double backMETByTypeTrain[nMETTypes] = {
+                        back_gMET, back_gMET_NC, back_gMET_Rms, back_jMET,
+                        back_JetMet, back_TowerMet, back_TotalMET, back_GEPJwoJMET
+                    };
+                    back_hw_trainPos_all->Fill(trainPos, w);
+                    for (int iA = 0; iA < nMETTypes; ++iA) {
+                        if (!hasGEPJwoJ && iA == gepJwoJMETTypeIdx) continue;
+                        for (int iT = 0; iT < nRateVsMuThr; ++iT)
+                            if (backMETByTypeTrain[iA] > rateVsMuThr[iT])
+                                back_hw_trainPos_pass[iA][iT]->Fill(trainPos, w);
+                    }
+                    if (hasMu)
+                        back_h2_trainPos_mu->Fill(trainPos, rateVsMuUseAverageMu ? averageMuBack : actualMuBack);
+                }
+            }
+
+            // --- Rate vs threshold per train-position interval fills ---
+            if (hasTrainPos && distFrontBunchTrainBack >= 0) {
+                const int iP = distFrontBunchTrainBack / train_pos_interval_width_;
+                if (iP >= n_train_pos_intervals_) {
+                    ++nTrainPosPastIntervals;
+                } else {
+                    const double backMETByTypeTrainInterval[nMETTypes] = {
+                        back_gMET, back_gMET_NC, back_gMET_Rms, back_jMET,
+                        back_JetMet, back_TowerMet, back_TotalMET, back_GEPJwoJMET
+                    };
+                    for (int iA = 0; iA < nMETTypes; ++iA) {
+                        if (!hasGEPJwoJ && iA == gepJwoJMETTypeIdx) continue;
+                        TH1F* h = back_hw_trainPosInterval_met[iA][iP];
+                        h->Fill(clampVal(h, backMETByTypeTrainInterval[iA]), w);
+                    }
+                }
+            }
             //back_h_gMETX->Fill(back_gMETX, w); back_h_gMETY->Fill(back_gMETY, w);
             //back_h_gMETX_NC->Fill(back_gMETX_NC, w); back_h_gMETY_NC->Fill(back_gMETY_NC, w);
             //back_h_gMETX_Rms->Fill(back_gMETX_Rms, w); back_h_gMETY_Rms->Fill(back_gMETY_Rms, w);
@@ -4487,6 +5125,13 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             back_hw_jMET->Fill(clampVal(back_hw_jMET, back_jMET), w);
             back_hw_JetMET->Fill(clampVal(back_hw_JetMET, back_JetMet), w);
             back_hw_TowerMET->Fill(clampVal(back_hw_TowerMET, back_TowerMet), w);
+            if (fill_met_significance_) {
+                metSigValues(1, w);
+                for (int t = 0; t < n_metsig_types_; ++t)
+                    if (metSigOn[t]) backHW_metSig[t]->Fill(clampMetSig(val_metSig[t][1]), w);
+                for (int t = 0; t < n_metsig_types_; ++t)
+                    if (backHW2_metSig[t]) fillMetSig2D(backHW2_metSig[t], t, w);
+            }
             // GEP JwoJ: the weighted rate histogram, the unweighted shape ones, and the
             // pairwise 2D comparisons. The 2D fills are UNWEIGHTED on purpose — see the note
             // where those histograms are booked.
@@ -4537,7 +5182,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             back_hwBin_TowerMET->Fill(clampVal(back_hwBin_TowerMET, back_TowerMet), wBin);
             if (hasGEPJwoJ)
                 back_hwBin_GEPJwoJMET->Fill(clampVal(back_hwBin_GEPJwoJMET, back_GEPJwoJMET), wBin);
-            if (hasGFexSimMET) {
+            if (hasGFexAODvsSim) {
                 gFexMETTreeBack->GetEntry(iEvt);          // AOD gFEX copies for the AOD-vs-Sim block
                 gFexMETNoiseCutTreeBack->GetEntry(iEvt);
                 gFexMETRmsTreeBack->GetEntry(iEvt);
@@ -4550,6 +5195,20 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                 back_hwBin_gMET_JwoJAOD->Fill(clampVal(back_hwBin_gMET_JwoJAOD, back_gMET_JwoJAOD), wBin);
                 back_hwBin_gMET_NCAOD->Fill(clampVal(back_hwBin_gMET_NCAOD,     back_gMET_NCAOD),   wBin);
                 back_hwBin_gMET_RmsAOD->Fill(clampVal(back_hwBin_gMET_RmsAOD,   back_gMET_RmsAOD),  wBin);
+            }
+            // All BX vs train bulk: same weight back_hw_* end up carrying (binomial if that swap is on)
+            if (hasTrainBulk && inTrainBulk(distFrontBunchTrainBack)) {
+                ++nTrainBulkBack;
+                const double wTrainBulk = (useBinomialRates && h_binomialCorr) ? wBin : w;
+                const double backMETByTypeTrainBulk[nMETTypes] = {
+                    back_gMET, back_gMET_NC, back_gMET_Rms, back_jMET,
+                    back_JetMet, back_TowerMet, back_TotalMET, back_GEPJwoJMET
+                };
+                for (int iA = 0; iA < nMETTypes; ++iA) {
+                    if (!hasGEPJwoJ && iA == gepJwoJMETTypeIdx) continue;
+                    TH1F* h = back_hw_trainBulk_met[iA];
+                    h->Fill(clampVal(h, backMETByTypeTrainBulk[iA]), wTrainBulk);
+                }
             }
             // 2D combined weighted histograms
             auto clamp2D_b = [&](double v) { return std::min(v, hi2D - 1e-9); };
@@ -4724,6 +5383,10 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
         adoptBinomial(back_hw_gMET_JwoJAOD, back_hwBin_gMET_JwoJAOD);
         adoptBinomial(back_hw_gMET_NCAOD,   back_hwBin_gMET_NCAOD);
         adoptBinomial(back_hw_gMET_RmsAOD,  back_hwBin_gMET_RmsAOD);
+        // All BX vs train bulk: each train-bulk spectrum to targetTotalRateHz over its own weight,
+        // i.e. the rate if every crossing behaved like the train bulk.
+        if (hasTrainBulk)
+            for (int iA = 0; iA < nMETTypes; ++iA) normalizeRateHist(back_hw_trainBulk_met[iA]);
 
         // Collision-rate version of a histogram that may have been swapped, for the places that
         // want to show both. Returns the argument unchanged when the swap did not happen.
@@ -4852,18 +5515,50 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
         double thr_GEPJwoJMET_40kHz = hasGEPJwoJ ? findThreshold(back_hw_GEPJwoJMET, 40e3) : 0.0;
         double thr_GEPJwoJMET_80kHz = hasGEPJwoJ ? findThreshold(back_hw_GEPJwoJMET, 80e3) : 0.0;
         double thr_GEPJwoJMET_60kHz = hasGEPJwoJ ? findThreshold(back_hw_GEPJwoJMET, 60e3) : 0.0;
-        double thr_gMET_JwoJAOD_20kHz = hasGFexSimMET ? findThreshold(back_hw_gMET_JwoJAOD, 20e3) : 0.0;
-        double thr_gMET_JwoJAOD_40kHz = hasGFexSimMET ? findThreshold(back_hw_gMET_JwoJAOD, 40e3) : 0.0;
-        double thr_gMET_JwoJAOD_80kHz = hasGFexSimMET ? findThreshold(back_hw_gMET_JwoJAOD, 80e3) : 0.0;
-        double thr_gMET_JwoJAOD_60kHz = hasGFexSimMET ? findThreshold(back_hw_gMET_JwoJAOD, 60e3) : 0.0;
-        double thr_gMET_NCAOD_20kHz   = hasGFexSimMET ? findThreshold(back_hw_gMET_NCAOD,   20e3) : 0.0;
-        double thr_gMET_NCAOD_40kHz   = hasGFexSimMET ? findThreshold(back_hw_gMET_NCAOD,   40e3) : 0.0;
-        double thr_gMET_NCAOD_80kHz   = hasGFexSimMET ? findThreshold(back_hw_gMET_NCAOD,   80e3) : 0.0;
-        double thr_gMET_NCAOD_60kHz   = hasGFexSimMET ? findThreshold(back_hw_gMET_NCAOD,   60e3) : 0.0;
-        double thr_gMET_RmsAOD_20kHz  = hasGFexSimMET ? findThreshold(back_hw_gMET_RmsAOD,  20e3) : 0.0;
-        double thr_gMET_RmsAOD_40kHz  = hasGFexSimMET ? findThreshold(back_hw_gMET_RmsAOD,  40e3) : 0.0;
-        double thr_gMET_RmsAOD_80kHz  = hasGFexSimMET ? findThreshold(back_hw_gMET_RmsAOD,  80e3) : 0.0;
-        double thr_gMET_RmsAOD_60kHz  = hasGFexSimMET ? findThreshold(back_hw_gMET_RmsAOD,  60e3) : 0.0;
+        double thr_gMET_JwoJAOD_20kHz = hasGFexAODvsSim ? findThreshold(back_hw_gMET_JwoJAOD, 20e3) : 0.0;
+        double thr_gMET_JwoJAOD_40kHz = hasGFexAODvsSim ? findThreshold(back_hw_gMET_JwoJAOD, 40e3) : 0.0;
+        double thr_gMET_JwoJAOD_80kHz = hasGFexAODvsSim ? findThreshold(back_hw_gMET_JwoJAOD, 80e3) : 0.0;
+        double thr_gMET_JwoJAOD_60kHz = hasGFexAODvsSim ? findThreshold(back_hw_gMET_JwoJAOD, 60e3) : 0.0;
+        double thr_gMET_NCAOD_20kHz   = hasGFexAODvsSim ? findThreshold(back_hw_gMET_NCAOD,   20e3) : 0.0;
+        double thr_gMET_NCAOD_40kHz   = hasGFexAODvsSim ? findThreshold(back_hw_gMET_NCAOD,   40e3) : 0.0;
+        double thr_gMET_NCAOD_80kHz   = hasGFexAODvsSim ? findThreshold(back_hw_gMET_NCAOD,   80e3) : 0.0;
+        double thr_gMET_NCAOD_60kHz   = hasGFexAODvsSim ? findThreshold(back_hw_gMET_NCAOD,   60e3) : 0.0;
+        double thr_gMET_RmsAOD_20kHz  = hasGFexAODvsSim ? findThreshold(back_hw_gMET_RmsAOD,  20e3) : 0.0;
+        double thr_gMET_RmsAOD_40kHz  = hasGFexAODvsSim ? findThreshold(back_hw_gMET_RmsAOD,  40e3) : 0.0;
+        double thr_gMET_RmsAOD_80kHz  = hasGFexAODvsSim ? findThreshold(back_hw_gMET_RmsAOD,  80e3) : 0.0;
+        double thr_gMET_RmsAOD_60kHz  = hasGFexAODvsSim ? findThreshold(back_hw_gMET_RmsAOD,  60e3) : 0.0;
+
+        // --- MET significance: S curves to targetTotalRateHz at threshold 0; MET thresholds from the histograms above ---
+        TH1F* back_hw_metSigMET[n_metsig_types_] = { back_hw_gMET, back_hw_JetMET, back_hw_TowerMET, back_hw_TotalMET };
+        for (int t = 0; t < n_metsig_types_; ++t) {
+            if (!metSigOn[t]) continue;
+            const double atZero = backHW_metSig[t]->Integral();
+            if (normalizeRateToTarget && atZero > 0.0) backHW_metSig[t]->Scale(targetTotalRateHz / atZero);
+            for (int r = 0; r < n_metsig_rates_; ++r) {
+                thr_metSig[t][0][r] = findThreshold(back_hw_metSigMET[t], metsig_rates_hz_[r]);
+                thr_metSig[t][1][r] = findThreshold(backHW_metSig[t],     metsig_rates_hz_[r]);
+            }
+        }
+        // MET OR / AND S: background to targetTotalRateHz at (0, 0), surfaces, best (MET, S) per rate
+        for (int t = 0; t < n_metsig_types_; ++t) {
+            if (!backHW2_metSig[t]) continue;
+            const double atZero = backHW2_metSig[t]->Integral();
+            if (normalizeRateToTarget && atZero > 0.0) backHW2_metSig[t]->Scale(targetTotalRateHz / atZero);
+            out2D_metSigComb[t][0] = metSigMakeRateVsEffOR(sigH2_metSig[t], backHW2_metSig[t]);
+            out2D_metSigComb[t][1] = MakeRateVsEff_ScanRMin(sigH2_metSig[t], backHW2_metSig[t]);
+            delete out2D_metSigComb[t][1].gRate_vsEff_all;
+            out2D_metSigComb[t][1].gRate_vsEff_all = nullptr;
+            const TAxis* ax = sigH2_metSig[t]->GetXaxis();
+            const TAxis* ay = sigH2_metSig[t]->GetYaxis();
+            for (int c = 0; c < n_metsig_combs_; ++c) {
+                for (int r = 0; r < n_metsig_rates_; ++r)
+                    best_metSigComb[t][c][r] = findBestThresholds2D(out2D_metSigComb[t][c], metsig_rates_hz_[r]);
+                // thresholds are bin low edges; half a bin in avoids landing in the bin below
+                const BestThresh2D& b = best_metSigComb[t][c][metsig_turnon_rate_idx_];
+                bestBin_metSigComb[t][c][0] = ax->FindFixBin(b.t1 + 0.5 * ax->GetBinWidth(1));
+                bestBin_metSigComb[t][c][1] = ay->FindFixBin(b.t2 + 0.5 * ay->GetBinWidth(1));
+            }
+        }
 
         // --- Rate-matched thresholds for the Z->mumu dimuon-p_{T} turn-ons ---
         // Same weighted background histograms and same findThreshold as the block above, indexed
@@ -4888,7 +5583,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
         };
         std::cout << "  Thresholds [GeV] at fixed background rate:\n"
                   << Form("  %-14s %6s %6s %6s %6s\n", "MET type", "20kHz", "40kHz", "60kHz", "80kHz");
-        if (hasGFexSimMET)
+        if (hasGFexAODvsSim)
             std::cout << thrRow("gMET JwoJSim", thr_gMET_JwoJAOD_20kHz, thr_gMET_JwoJAOD_40kHz,
                                 thr_gMET_JwoJAOD_60kHz, thr_gMET_JwoJAOD_80kHz)
                       << thrRow("gMET NCSim",   thr_gMET_NCAOD_20kHz,   thr_gMET_NCAOD_40kHz,
@@ -4934,7 +5629,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
         };
         std::cout << "  Signal efficiency [%] at those thresholds (" << nSig << " events):\n"
                   << Form("  %-14s %6s %6s %6s %6s\n", "MET type", "20kHz", "40kHz", "60kHz", "80kHz");
-        if (hasGFexSimMET)
+        if (hasGFexAODvsSim)
             std::cout << effRow("gMET JwoJSim", sig_h_gMET_JwoJAOD, thr_gMET_JwoJAOD_20kHz,
                                 thr_gMET_JwoJAOD_40kHz, thr_gMET_JwoJAOD_60kHz, thr_gMET_JwoJAOD_80kHz)
                       << effRow("gMET NCSim",   sig_h_gMET_NCAOD,   thr_gMET_NCAOD_20kHz,
@@ -4951,6 +5646,41 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
         if (hasGEPJwoJ)
             std::cout << effRow("GEPJwoJMET", sig_h_GEPJwoJMET, thr_GEPJwoJMET_20kHz, thr_GEPJwoJMET_40kHz,
                                 thr_GEPJwoJMET_60kHz, thr_GEPJwoJMET_80kHz);
+
+        // --- All BX vs train bulk: 80 kHz thresholds and signal efficiency ---
+        const std::string trainBulkName = Form("BX %d-%d", train_bulk_min_, train_bulk_max_);
+        TH1F* sigAllBXByType[nMETTypes] = {
+            sig_h_gMET, sig_h_gMET_NC, sig_h_gMET_Rms, sig_h_jMET,
+            sig_h_JetMet, sig_h_TowerMet, sig_h_TotalMET, sig_h_GEPJwoJMET
+        };
+        const double thrAllBX80[nMETTypes] = {
+            thr_gMET_80kHz, thr_gMET_NC_80kHz, thr_gMET_Rms_80kHz, thr_jMET_80kHz,
+            thr_JetMET_80kHz, thr_TowerMET_80kHz, thr_TotalMET_80kHz, thr_GEPJwoJMET_80kHz
+        };
+        double thrTrainBulk80[nMETTypes] = {};
+        if (hasTrainBulk) {
+            Long64_t nSigTrainBulk = 0;
+            for (char b : sigInTrainBulk) nSigTrainBulk += b;
+            std::cout << "  [train bulk] " << trainBulkName << ": " << nSigTrainBulk << " of " << nSig
+                      << " signal events, " << nTrainBulkBack << " of " << (Long64_t)back_h_TotalMET->GetEntries()
+                      << " background events\n"
+                      << "  [train bulk] 80 kHz threshold [GeV] and signal efficiency [%], all BX vs " << trainBulkName
+                      << "; last column = " << trainBulkName << " rate at the all-BX threshold [kHz]\n"
+                      << Form("  %-14s %8s %8s %8s %8s %10s\n", "MET type", "thr all", "thr bulk",
+                              "eff all", "eff bulk", "R bulk");
+            for (int iA = 0; iA < nMETTypes; ++iA) {
+                if (!hasGEPJwoJ && iA == gepJwoJMETTypeIdx) continue;
+                TH1F* hBkgBulk = back_hw_trainBulk_met[iA];
+                thrTrainBulk80[iA] = findThreshold(hBkgBulk, 80e3);
+                const double rateBulkAtAllThr = 1e-2 * sigEffAbove(hBkgBulk, thrAllBX80[iA])
+                                              * hBkgBulk->Integral(0, hBkgBulk->GetNbinsX() + 1);
+                std::cout << Form("  %-14s %8.1f %8.1f %8.2f %8.2f %10.1f\n", metTypeShort[iA],
+                                  thrAllBX80[iA], thrTrainBulk80[iA],
+                                  sigEffAbove(sigAllBXByType[iA], thrAllBX80[iA]),
+                                  sigEffAbove(sig_h_trainBulk_met[iA], thrTrainBulk80[iA]),
+                                  1e-3 * rateBulkAtAllThr);
+            }
+        }
 
         // --- Estimated background rate for fixed-threshold trigger items (kHz) ---
         // gXEJWOJ = gFEX XE (JwoJ), jXE = jFEX XE, and the number in the ITEM NAME is the menu
@@ -5132,6 +5862,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             gNomJwoJSig->GetEntry(iEvt);   // nominal gFEX (resim when available, else AOD)
             gNomNCSig->GetEntry(iEvt);
             gNomRmsSig->GetEntry(iEvt);
+            if (hasGFexSimMET) { sig_gSumET *= gfex_resim_sumet_scale_; sig_gSumET_NC *= gfex_resim_sumet_scale_; sig_gSumET_Rms *= gfex_resim_sumet_scale_; }
             metTruthTreeSig->GetEntry(iEvt);
             sig_metTruthCaloX = -sig_metTruthCaloX; sig_metTruthCaloY = -sig_metTruthCaloY; // Int -> MET direction
             double truthMET = clampVal(h_turnOn_denom, sig_metTruthCalo);
@@ -5161,6 +5892,29 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             if (sig_TowerMet  > thr_TowerMET_40kHz)  h_turnOn_num_TowerMET_40kHz->Fill(truthMET);
             if (sig_TowerMet  > thr_TowerMET_80kHz)  h_turnOn_num_TowerMET_80kHz->Fill(truthMET);
             if (sig_TowerMet  > thr_TowerMET_60kHz)  h_turnOn_num_TowerMET_60kHz->Fill(truthMET);
+            if (fill_met_significance_) {
+                metSigValues(0, 0.0);   // w = 0: tallied in the first pass
+                for (int t = 0; t < n_metsig_types_; ++t) {
+                    if (!metSigOn[t]) continue;
+                    for (int k = 0; k < 2; ++k)
+                        for (int r = 0; r < n_metsig_rates_; ++r)
+                            if (val_metSig[t][k] > thr_metSig[t][k][r]) {
+                                ++nPass_metSig[t][k][r];
+                                if (r == metsig_turnon_rate_idx_) hTurnOnNum_metSig[t][k]->Fill(truthMET);
+                            }
+                }
+                // MET OR / AND S at the best turn-on-rate thresholds, in bins as the 2D scan
+                for (int t = 0; t < n_metsig_types_; ++t) {
+                    if (!sigH2_metSig[t]) continue;
+                    const int ix = sigH2_metSig[t]->GetXaxis()->FindFixBin(clampMetSig2DMET(val_metSig[t][0]));
+                    const int iy = sigH2_metSig[t]->GetYaxis()->FindFixBin(clampMetSig(val_metSig[t][1]));
+                    for (int c = 0; c < n_metsig_combs_; ++c) {
+                        const bool passMET = ix >= bestBin_metSigComb[t][c][0];
+                        const bool passS   = iy >= bestBin_metSigComb[t][c][1];
+                        if (c ? (passMET && passS) : (passMET || passS)) hTurnOnNum_metSigComb[t][c]->Fill(truthMET);
+                    }
+                }
+            }
             if (sig_TotalMET  > thr_TotalMET_20kHz)  h_turnOn_num_TotalMET_20kHz->Fill(truthMET);
             if (sig_TotalMET  > thr_TotalMET_40kHz)  h_turnOn_num_TotalMET_40kHz->Fill(truthMET);
             if (sig_TotalMET  > thr_TotalMET_80kHz)  h_turnOn_num_TotalMET_80kHz->Fill(truthMET);
@@ -5170,6 +5924,18 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                 if (sig_GEPJwoJMET > thr_GEPJwoJMET_40kHz) h_turnOn_num_GEPJwoJMET_40kHz->Fill(truthMET);
                 if (sig_GEPJwoJMET > thr_GEPJwoJMET_80kHz) h_turnOn_num_GEPJwoJMET_80kHz->Fill(truthMET);
                 if (sig_GEPJwoJMET > thr_GEPJwoJMET_60kHz) h_turnOn_num_GEPJwoJMET_60kHz->Fill(truthMET);
+            }
+            // All BX vs train bulk: 80 kHz turn-on numerators at the train-bulk thresholds
+            if (hasTrainBulk && sigInTrainBulk[iEvt]) {
+                const double sigMETByTypeTrainBulk[nMETTypes] = {
+                    sig_gMET, sig_gMET_NC, sig_gMET_Rms, sig_jMET,
+                    sig_JetMet, sig_TowerMet, sig_TotalMET, sig_GEPJwoJMET
+                };
+                for (int iA = 0; iA < nMETTypes; ++iA) {
+                    if (!hasGEPJwoJ && iA == gepJwoJMETTypeIdx) continue;
+                    if (sigMETByTypeTrainBulk[iA] > thrTrainBulk80[iA])
+                        h_turnOn_num_trainBulk_80kHz[iA]->Fill(truthMET);
+                }
             }
 
             // --- Z->mumu turn-on vs dimuon p_{T} ---
@@ -5196,7 +5962,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                     }
                 }
             }
-            if (hasGFexSimMET) {
+            if (hasGFexAODvsSim) {
                 gFexMETTreeSig->GetEntry(iEvt);          // AOD gFEX copies for the AOD-vs-Sim block
                 gFexMETNoiseCutTreeSig->GetEntry(iEvt);
                 gFexMETRmsTreeSig->GetEntry(iEvt);
@@ -5349,6 +6115,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             gNomJwoJBack->GetEntry(iEvt);   // nominal gFEX (resim when available, else AOD)
             gNomNCBack->GetEntry(iEvt);
             gNomRmsBack->GetEntry(iEvt);
+            if (hasGFexSimMET) { back_gSumET *= gfex_resim_sumet_scale_; back_gSumET_NC *= gfex_resim_sumet_scale_; back_gSumET_Rms *= gfex_resim_sumet_scale_; }
             metTruthTreeBack->GetEntry(iEvt);
             back_metTruthCaloX = -back_metTruthCaloX; back_metTruthCaloY = -back_metTruthCaloY; // Int -> MET direction
             eventInfoTreeBack->GetEntry(iEvt);
@@ -5356,7 +6123,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             if (hasWTAConeJets) gepWTAConeCellsTowersJetsTreeBack->GetEntry(iEvt);
             if (hasTruthAntiKt4WZDressed) truthAntiKt4WZDressedJetsTreeBack->GetEntry(iEvt);
             if (hasInTimeAntiKt4TruthJets) inTimeAntiKt4TruthJetsTreeBack->GetEntry(iEvt);
-            double w = eventWeightsValuesBack->at(0);
+            double w = rescaledBackgroundWeight(eventWeightsValuesBack->at(0), bkgWeightRescale, sampleJZSliceBack);
 
             double phi_GEP  = std::atan2(back_TotalMETY, back_TotalMETX);
             //double phi_gFEX = std::atan2(back_gMETY, back_gMETX);
@@ -5561,7 +6328,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                 eventInfoTreeBack->GetEntry(iEvt);
                 if (!keepBackgroundEvent(passHSTPValuesBack, sampleJZSliceBack, eventWeightsValuesBack)) continue;
                 if (!eventWeightsValuesBack || eventWeightsValuesBack->empty()) continue;
-                const double w = eventWeightsValuesBack->at(0);
+                const double w = rescaledBackgroundWeight(eventWeightsValuesBack->at(0), bkgWeightRescale, sampleJZSliceBack);
                 for (int iV = 0; iV < nPUSup; ++iV) {
                     if (!hasMultVariant[iV]) continue;
                     multJetTreeBack[iV]->GetEntry(iEvt);
@@ -5590,6 +6357,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             TH1F* eff = (TH1F*)num->Clone(name.c_str());
             eff->SetDirectory(0);
             eff->Divide(num, h_turnOn_denom, 1.0, 1.0, "B");
+            if (h_turnOn_denom->Integral() > 0) turnon_int_eff_[name] = num->Integral() / h_turnOn_denom->Integral();
             return eff;
         };
         TH1F* eff_gMET_20kHz      = makeEff(h_turnOn_num_gMET_20kHz,      "eff_gMET_20kHz_"     +tag);
@@ -5649,18 +6417,31 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
         TH1F* eff_combo_Rms_Tower_40kHz  = makeEff(h_turnOn_num_combo_Rms_Tower_40kHz,  "eff_combo_Rms_Tower_40kHz_" +tag);
         TH1F* eff_combo_Rms_Tower_80kHz  = makeEff(h_turnOn_num_combo_Rms_Tower_80kHz,  "eff_combo_Rms_Tower_80kHz_" +tag);
         TH1F* eff_combo_Rms_Tower_60kHz  = makeEff(h_turnOn_num_combo_Rms_Tower_60kHz,  "eff_combo_Rms_Tower_60kHz_" +tag);
-        TH1F* eff_gMET_JwoJAOD_20kHz = hasGFexSimMET ? makeEff(h_turnOn_num_gMET_JwoJAOD_20kHz, "eff_gMET_JwoJAOD_20kHz_"+tag) : nullptr;
-        TH1F* eff_gMET_JwoJAOD_40kHz = hasGFexSimMET ? makeEff(h_turnOn_num_gMET_JwoJAOD_40kHz, "eff_gMET_JwoJAOD_40kHz_"+tag) : nullptr;
-        TH1F* eff_gMET_JwoJAOD_80kHz = hasGFexSimMET ? makeEff(h_turnOn_num_gMET_JwoJAOD_80kHz, "eff_gMET_JwoJAOD_80kHz_"+tag) : nullptr;
-        TH1F* eff_gMET_JwoJAOD_60kHz = hasGFexSimMET ? makeEff(h_turnOn_num_gMET_JwoJAOD_60kHz, "eff_gMET_JwoJAOD_60kHz_"+tag) : nullptr;
-        TH1F* eff_gMET_NCAOD_20kHz   = hasGFexSimMET ? makeEff(h_turnOn_num_gMET_NCAOD_20kHz,   "eff_gMET_NCAOD_20kHz_"+tag)   : nullptr;
-        TH1F* eff_gMET_NCAOD_40kHz   = hasGFexSimMET ? makeEff(h_turnOn_num_gMET_NCAOD_40kHz,   "eff_gMET_NCAOD_40kHz_"+tag)   : nullptr;
-        TH1F* eff_gMET_NCAOD_80kHz   = hasGFexSimMET ? makeEff(h_turnOn_num_gMET_NCAOD_80kHz,   "eff_gMET_NCAOD_80kHz_"+tag)   : nullptr;
-        TH1F* eff_gMET_NCAOD_60kHz   = hasGFexSimMET ? makeEff(h_turnOn_num_gMET_NCAOD_60kHz,   "eff_gMET_NCAOD_60kHz_"+tag)   : nullptr;
-        TH1F* eff_gMET_RmsAOD_20kHz  = hasGFexSimMET ? makeEff(h_turnOn_num_gMET_RmsAOD_20kHz,  "eff_gMET_RmsAOD_20kHz_"+tag)  : nullptr;
-        TH1F* eff_gMET_RmsAOD_40kHz  = hasGFexSimMET ? makeEff(h_turnOn_num_gMET_RmsAOD_40kHz,  "eff_gMET_RmsAOD_40kHz_"+tag)  : nullptr;
-        TH1F* eff_gMET_RmsAOD_80kHz  = hasGFexSimMET ? makeEff(h_turnOn_num_gMET_RmsAOD_80kHz,  "eff_gMET_RmsAOD_80kHz_"+tag)  : nullptr;
-        TH1F* eff_gMET_RmsAOD_60kHz  = hasGFexSimMET ? makeEff(h_turnOn_num_gMET_RmsAOD_60kHz,  "eff_gMET_RmsAOD_60kHz_"+tag)  : nullptr;
+        TH1F* eff_gMET_JwoJAOD_20kHz = hasGFexAODvsSim ? makeEff(h_turnOn_num_gMET_JwoJAOD_20kHz, "eff_gMET_JwoJAOD_20kHz_"+tag) : nullptr;
+        TH1F* eff_gMET_JwoJAOD_40kHz = hasGFexAODvsSim ? makeEff(h_turnOn_num_gMET_JwoJAOD_40kHz, "eff_gMET_JwoJAOD_40kHz_"+tag) : nullptr;
+        TH1F* eff_gMET_JwoJAOD_80kHz = hasGFexAODvsSim ? makeEff(h_turnOn_num_gMET_JwoJAOD_80kHz, "eff_gMET_JwoJAOD_80kHz_"+tag) : nullptr;
+        TH1F* eff_gMET_JwoJAOD_60kHz = hasGFexAODvsSim ? makeEff(h_turnOn_num_gMET_JwoJAOD_60kHz, "eff_gMET_JwoJAOD_60kHz_"+tag) : nullptr;
+        TH1F* eff_gMET_NCAOD_20kHz   = hasGFexAODvsSim ? makeEff(h_turnOn_num_gMET_NCAOD_20kHz,   "eff_gMET_NCAOD_20kHz_"+tag)   : nullptr;
+        TH1F* eff_gMET_NCAOD_40kHz   = hasGFexAODvsSim ? makeEff(h_turnOn_num_gMET_NCAOD_40kHz,   "eff_gMET_NCAOD_40kHz_"+tag)   : nullptr;
+        TH1F* eff_gMET_NCAOD_80kHz   = hasGFexAODvsSim ? makeEff(h_turnOn_num_gMET_NCAOD_80kHz,   "eff_gMET_NCAOD_80kHz_"+tag)   : nullptr;
+        TH1F* eff_gMET_NCAOD_60kHz   = hasGFexAODvsSim ? makeEff(h_turnOn_num_gMET_NCAOD_60kHz,   "eff_gMET_NCAOD_60kHz_"+tag)   : nullptr;
+        TH1F* eff_gMET_RmsAOD_20kHz  = hasGFexAODvsSim ? makeEff(h_turnOn_num_gMET_RmsAOD_20kHz,  "eff_gMET_RmsAOD_20kHz_"+tag)  : nullptr;
+        TH1F* eff_gMET_RmsAOD_40kHz  = hasGFexAODvsSim ? makeEff(h_turnOn_num_gMET_RmsAOD_40kHz,  "eff_gMET_RmsAOD_40kHz_"+tag)  : nullptr;
+        TH1F* eff_gMET_RmsAOD_80kHz  = hasGFexAODvsSim ? makeEff(h_turnOn_num_gMET_RmsAOD_80kHz,  "eff_gMET_RmsAOD_80kHz_"+tag)  : nullptr;
+        TH1F* eff_gMET_RmsAOD_60kHz  = hasGFexAODvsSim ? makeEff(h_turnOn_num_gMET_RmsAOD_60kHz,  "eff_gMET_RmsAOD_60kHz_"+tag)  : nullptr;
+        // All BX vs train bulk: 80 kHz efficiencies over the train-bulk denominator
+        TH1F* effTrainBulk80[nMETTypes] = {};
+        if (hasTrainBulk)
+            for (int iA = 0; iA < nMETTypes; ++iA) {
+                if (!hasGEPJwoJ && iA == gepJwoJMETTypeIdx) continue;
+                TH1F* e = (TH1F*)h_turnOn_num_trainBulk_80kHz[iA]->Clone(
+                    (std::string("eff_trainBulk_80kHz_") + metTypeShort[iA] + "_" + tag).c_str());
+                e->SetDirectory(0);
+                e->Divide(h_turnOn_num_trainBulk_80kHz[iA], h_turnOn_denom_trainBulk, 1.0, 1.0, "B");
+                if (h_turnOn_denom_trainBulk->Integral() > 0)
+                    turnon_int_eff_[e->GetName()] = h_turnOn_num_trainBulk_80kHz[iA]->Integral() / h_turnOn_denom_trainBulk->Integral();
+                effTrainBulk80[iA] = e;
+            }
 
         // Z->mumu dimuon-p_{T} efficiencies — same binomial division, against the dimuon
         // denominator rather than the truth-MET one.
@@ -5811,10 +6592,10 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                 BkgProcLabel bkgProc;   // background-only canvases: label as QCD dijet
                 drawComponentMultiDist(bkgX, termLbls, "GEP MET_{x} terms — background",
                                        "MET_{x} [GeV]", fDir + "GEP_METx_terms_bkg.pdf",
-                                       /*logy=*/true, "GeV");
+                                       /*logy=*/true, "GeV", "", 300.0);
                 drawComponentMultiDist(bkgY, termLbls, "GEP MET_{y} terms — background",
                                        "MET_{y} [GeV]", fDir + "GEP_METy_terms_bkg.pdf",
-                                       /*logy=*/true, "GeV");
+                                       /*logy=*/true, "GeV", "", 300.0);
                 drawComponentMultiDist(bkgP, termLbls, "GEP MET #phi terms — background",
                                        "#phi(MET) [rad]", fDir + "GEP_METphi_terms_bkg.pdf",
                                        /*logy=*/false, "rad");
@@ -5948,6 +6729,100 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                       << " (raw), " << back_hw_nPrimaryVertices->GetMean() << " (rate weighted)\n";
         }
 
+        // --- Rate vs bunch-train position, and train position vs mu ---
+        // R(pos) = f_BX x [Sum(w) passing thr] / [Sum(w) all] per bin, as in the rate-vs-mu block.
+        if (hasTrainPos) {
+            std::cout << "  [rate vs train pos] events with unknown position (-1): " << nTrainPosUnknown
+                      << ", outside [" << trainPosAxisMin << ", " << trainPosAxisMax << "): " << nTrainPosOutside << "\n";
+            const std::string btDir = fDir + "BunchTrain/";
+            gSystem->mkdir(btDir.c_str(), true);
+            for (int iT = 0; iT < nRateVsMuThr; ++iT) {
+                std::vector<TGraphErrors*> graphs;
+                std::vector<std::string>   graphLabels;
+                for (int iA = 0; iA < nMETTypes; ++iA) {
+                    if (!hasGEPJwoJ && iA == gepJwoJMETTypeIdx) continue;
+                    TH1F* numer = back_hw_trainPos_pass[iA][iT];
+                    std::vector<double> xs, ys, xerrs, yerrs;
+                    for (int ib = 1; ib <= back_hw_trainPos_all->GetNbinsX(); ++ib) {
+                        const double d = back_hw_trainPos_all->GetBinContent(ib);
+                        if (d <= 0.0) continue;
+                        xs.push_back(back_hw_trainPos_all->GetBinCenter(ib));
+                        ys.push_back(kCrossingRateHz * numer->GetBinContent(ib) / d);
+                        xerrs.push_back(0.0);
+                        yerrs.push_back(kCrossingRateHz * numer->GetBinError(ib) / d);
+                    }
+                    if (xs.empty()) continue;
+                    graphs.push_back(new TGraphErrors(xs.size(), xs.data(), ys.data(),
+                                                      xerrs.data(), yerrs.data()));
+                    graphLabels.push_back(metTypeLabel[iA]);
+                }
+                drawRateVsTrainPosOverlay(graphs, graphLabels,
+                                          Form("Rate vs train position, MET > %.0f GeV", rateVsMuThr[iT]),
+                                          btDir + "RateVsTrainFront_MET" + rateVsMuThrName[iT] + ".pdf",
+                                          Form("MET > %.0f GeV", rateVsMuThr[iT]));
+                for (auto* g : graphs) delete g;
+            }
+
+            if (hasMu && back_h2_trainPos_mu->GetEntries() > 0) {
+                BkgProcLabel bkgProc;
+                // Trim the mu axis to the populated rows: one file covers only its own pileup range.
+                int yLo = 0, yHi = 0;
+                TH1D* muProj = back_h2_trainPos_mu->ProjectionY("_py_trainPos");
+                for (int ib = 1; ib <= muProj->GetNbinsX(); ++ib)
+                    if (muProj->GetBinContent(ib) > 0) { if (!yLo) yLo = ib; yHi = ib; }
+                delete muProj;
+                if (yLo) back_h2_trainPos_mu->GetYaxis()->SetRange(yLo, yHi);
+                back_h2_trainPos_mu->GetXaxis()->SetTitle("Distance from bunch-train front [BCID]");
+                back_h2_trainPos_mu->GetYaxis()->SetTitle("#LTPU#GT");
+                back_h2_trainPos_mu->GetZaxis()->SetTitle("Events");
+                TCanvas cBT(("c_trainPos_mu_"+tag).c_str(), "", 700, 600);
+                cBT.SetRightMargin(0.17); cBT.SetLeftMargin(0.14);
+                cBT.SetBottomMargin(0.14); cBT.SetTicks(1, 1);
+                back_h2_trainPos_mu->Draw("COLZ");
+                cBT.cd(); DrawATLASLabel();
+                cBT.SaveAs((btDir + "TrainFront_vs_PU.pdf").c_str());
+                std::cout << "  [train pos vs mu] correlation factor = "
+                          << back_h2_trainPos_mu->GetCorrelationFactor(1, 2) << "\n";
+            }
+        }
+        delete back_hw_trainPos_all;
+        for (int iA = 0; iA < nMETTypes; ++iA)
+            for (int iT = 0; iT < nRateVsMuThr; ++iT) delete back_hw_trainPos_pass[iA][iT];
+        delete back_h2_trainPos_mu;
+
+        // --- Rate vs MET threshold per train-position interval, one canvas per MET type ---
+        // Each interval scaled to f_BX over its own weight, as R(pos) above, so all curves start at f_BX.
+        if (hasTrainPos) {
+            std::cout << "  [rate vs thr per train pos] events at or past position "
+                      << n_train_pos_intervals_ * train_pos_interval_width_ << " (dropped): "
+                      << nTrainPosPastIntervals << "\n";
+            const std::string btDir = fDir + "BunchTrain/";
+            for (int iA = 0; iA < nMETTypes; ++iA) {
+                if (!hasGEPJwoJ && iA == gepJwoJMETTypeIdx) continue;
+                if (hasOverlapRemoval && iA == towerMETTypeIdx) continue;
+                std::vector<TH1F*>       intervalHists;
+                std::vector<std::string> intervalLabels;
+                for (int iP = 0; iP < n_train_pos_intervals_; ++iP) {
+                    TH1F* h = back_hw_trainPosInterval_met[iA][iP];
+                    const double sumW = h->Integral();
+                    if (sumW <= 0.0) continue;
+                    h->Scale(kCrossingRateHz / sumW);
+                    intervalHists.push_back(h);
+                    const int lo = iP * train_pos_interval_width_;
+                    intervalLabels.push_back(Form("%d-%d", lo, lo + train_pos_interval_width_ - 1));
+                }
+                std::string metName = metTypeLabel[iA];
+                if (metName.find("MET") == std::string::npos) metName += " MET";
+                drawRateVsThrTrainPosOverlay(intervalHists, intervalLabels,
+                                             metName + " rate vs threshold per train position",
+                                             metName + " threshold [GeV]",
+                                             btDir + "RateVsThr_TrainFrontIntervals_" + metTypeShort[iA] + ".pdf",
+                                             "Distance from train front [BCID]");
+            }
+        }
+        for (int iA = 0; iA < nMETTypes; ++iA)
+            for (int iP = 0; iP < n_train_pos_intervals_; ++iP) delete back_hw_trainPosInterval_met[iA][iP];
+
         // --- Per-JZ-slice MET distributions ---
         TString jzDir = (fDir + "JZSlices/").c_str();
         gSystem->mkdir(jzDir);
@@ -6073,7 +6948,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             drawJZ0Comparison(collisionHist(back_hw_TotalMET), back_hw_TotalMET_JZ0, back_hwBin_TotalMET, "GEP Total MET", "GEP_TotalMET");
             if (hasGEPJwoJ)
                 drawJZ0Comparison(collisionHist(back_hw_GEPJwoJMET), back_hw_GEPJwoJMET_JZ0, back_hwBin_GEPJwoJMET, "GEP JwoJ MET", "GEP_JwoJMET");
-            if (hasGFexSimMET) {
+            if (hasGFexAODvsSim) {
                 drawJZ0Comparison(collisionHist(back_hw_gMET_JwoJAOD), back_hw_gMET_JwoJAOD_JZ0, back_hwBin_gMET_JwoJAOD, "gFEX JwoJ (AOD)",     "gFEX_MET_AOD");
                 drawJZ0Comparison(collisionHist(back_hw_gMET_NCAOD),   back_hw_gMET_NCAOD_JZ0,   back_hwBin_gMET_NCAOD,   "gFEX NoiseCut (AOD)", "gFEX_NoiseCut_MET_AOD");
                 drawJZ0Comparison(collisionHist(back_hw_gMET_RmsAOD),  back_hw_gMET_RmsAOD_JZ0,  back_hwBin_gMET_RmsAOD,  "gFEX Rms (AOD)",      "gFEX_RMS_MET_AOD");
@@ -7162,8 +8037,8 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                 bTowG.push_back(makeMultVsThresholdGraph(back_prof_nTowersVsThr[iV], kBlack));
                 sTowP.push_back(makeMultPercentileGraph(sig_h2_nTowersVsThr[iV],  kMultPercentile, kBlack));
                 bTowP.push_back(makeMultPercentileGraph(back_h2_nTowersVsThr[iV], kMultPercentile, kBlack));
-                sJetP.push_back(makeMultPercentileGraph(sig_h2_nJetsVsThr[iV],    kMultPercentile, kBlack));
-                bJetP.push_back(makeMultPercentileGraph(back_h2_nJetsVsThr[iV],   kMultPercentile, kBlack));
+                sJetP.push_back(makeMultPercentileGraph(sig_h2_nJetsVsThr[iV],    kMultPercentile, kBlack, kMaxJetCount));
+                bJetP.push_back(makeMultPercentileGraph(back_h2_nJetsVsThr[iV],   kMultPercentile, kBlack, kMaxJetCount));
             }
             drawMultiplicityOverlay(sJet, bJet, vLbls, "GEP jet multiplicity",
                                     "N_{GEP jets} (E_{T} > 0)",
@@ -7172,7 +8047,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                                     "N_{GEP towers} (E_{T} > 0)",
                                     multDir + "NTowers.pdf", /*logx=*/true, fileSignalName);
             drawMultVsThresholdOverlay(sJetG, bJetG, vLbls, "GEP jet multiplicity vs threshold",
-                                       "Jet E_{T} threshold [GeV]", "#LTN_{GEP jets}#GT",
+                                       jetThrAxisTitle(pairCalibratedJets), "#LTN_{GEP jets}#GT",
                                        multDir + "NJets_vs_Threshold.pdf", jetThrMax,
                                        /*logy=*/false, kJetMultThrYMax, fileSignalName,
                                        sJetP, bJetP,
@@ -7359,6 +8234,196 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             drawRateVsEffOverlay(gepRVE, gepRVELabels, (fDir + "RateVsEff_GEP_AlgoComparison.pdf"), "");
         }
 
+        // --- MET significance vs MET (<fDir>METSignificance/): per algorithm, then the S comparisons ---
+        if (fill_met_significance_) {
+            const int rOn = metsig_turnon_rate_idx_;
+            const std::string msDir   = fDir + "METSignificance/";
+            const std::string rateLbl = Form("Rate = %.0f kHz", metsig_rates_hz_[rOn] / 1e3);
+            gSystem->mkdir(msDir.c_str(), true);
+            TGraph* rveMET[n_metsig_types_] = { out_RateVsEff_gMET.gRate_vsEff,     out_RateVsEff_JetMET.gRate_vsEff,
+                                                out_RateVsEff_TowerMET.gRate_vsEff, out_RateVsEff_TotalMET.gRate_vsEff };
+            auto sigEffMS = [&](int t, int k, int r) { return nSig > 0 ? double(nPass_metSig[t][k][r]) / nSig : 0.0; };
+            auto pctMS    = [](double a, double b) { return b > 0.0 ? 100.0 * a / b : 0.0; };
+
+            printf("  [METSig] threshold [GeV for MET, sqrt(GeV) for S] / signal efficiency; background = %s\n", rateSampleName().c_str());
+            printf("  [METSig] %-26s", "");
+            for (int r = 0; r < n_metsig_rates_; ++r) printf("  %16s", metsig_rate_names_[r]);
+            printf("\n");
+            for (int t = 0; t < n_metsig_types_; ++t) {
+                if (!metSigOn[t]) continue;
+                for (int k = 0; k < 2; ++k) {
+                    printf("  [METSig] %-26s", (std::string(metsig_type_short_[t]) + (k ? " MET/sqrt(SumET)" : " MET")).c_str());
+                    for (int r = 0; r < n_metsig_rates_; ++r) printf("  %8.2f %6.2f%%", thr_metSig[t][k][r], 100.0 * sigEffMS(t, k, r));
+                    printf("\n");
+                }
+                printf("  [METSig] %-26s MET > 0 with SumET <= 0 (S = 0): sig %.3g%%, bkg %.3g%% | S >= %.0f: sig %.3g%%, bkg %.3g%%\n",
+                       metsig_type_short_[t], pctMS(wZeroSum_metSig[0][t], wAll_metSig[0]), pctMS(wZeroSum_metSig[1][t], wAll_metSig[1]),
+                       metsig_max_, pctMS(wCapped_metSig[0][t], wAll_metSig[0]), pctMS(wCapped_metSig[1][t], wAll_metSig[1]));
+            }
+
+            TH1F*   effMS[n_metsig_types_][2] = {};
+            TH1F*   rateMS[n_metsig_types_]   = {};
+            TGraph* rveMS[n_metsig_types_]    = {};
+            TGraph* frontMS[n_metsig_types_][n_metsig_combs_] = {};
+            TH1F*   effComb[n_metsig_types_][n_metsig_combs_] = {};
+            std::vector<TH1F*>       sRates, sEffs;
+            std::vector<TGraph*>     sRVE;
+            std::vector<std::string> sLbls, sEffLbls;
+            for (int t = 0; t < n_metsig_types_; ++t) {
+                if (!metSigOn[t]) continue;
+                const std::string sh = metsig_type_short_[t];
+                for (int k = 0; k < 2; ++k) {
+                    effMS[t][k] = (TH1F*)hTurnOnNum_metSig[t][k]->Clone(Form("eff_METSig_%s_%s_%s", sh.c_str(), k ? "S" : "MET", tag.c_str()));
+                    effMS[t][k]->SetDirectory(nullptr);
+                    effMS[t][k]->Divide(hTurnOnNum_metSig[t][k], h_turnOn_denom, 1.0, 1.0, "B");
+                }
+                rateMS[t] = metSigRebinnedClone(backHW_metSig[t], metsig_rate_rebin_, "_rate");
+                rveMS[t]  = metSigRateVsEff(sigH_metSig[t], backHW_metSig[t], metsig_rate_rebin_);
+                {
+                    const double xMaxD = metSigDistXMax({ sigH_metSig[t], backHW_metSig[t] });
+                    TH1F* sigD  = metSigDistClone(sigH_metSig[t],   xMaxD, "_dist");
+                    TH1F* backD = metSigDistClone(backHW_metSig[t], xMaxD, "_dist");
+                    drawMETSigOverlay(sigD, backD, metSigLabel(t) + " [#sqrt{GeV}]", msDir + "METSignificance_" + sh + ".pdf");
+                    delete sigD; delete backD;
+                }
+                const std::string effLblS = metSigEffLabel(metSigLabel(t), 1, thr_metSig[t][1][rOn], sigEffMS(t, 1, rOn));
+                drawRateVsEffOverlay({ rveMET[t], rveMS[t] }, { metsig_met_label_[t], metSigLabel(t) },
+                                     msDir + "RateVsEff_" + sh + "_MET_vs_METSignificance.pdf", "",
+                                     kRateVsEffMinRateHz, metsig_rates_hz_[rOn]);
+                drawTurnOnOverlay({ effMS[t][0], effMS[t][1] },
+                                  { metSigEffLabel(metsig_met_label_[t], 0, thr_metSig[t][0][rOn], sigEffMS(t, 0, rOn)), effLblS },
+                                  "", msDir + "TurnOn_" + sh + "_MET_vs_METSignificance_" + metsig_rate_names_[rOn] + ".pdf",
+                                  {}, rateLbl, sig_h_metTruthCalo_coarse);
+                sRates.push_back(rateMS[t]);
+                sRVE.push_back(rveMS[t]);
+                sLbls.push_back(metSigLabel(t));
+                sEffs.push_back(effMS[t][1]);
+                sEffLbls.push_back(effLblS);
+
+                // MET OR / AND S: frontiers against MET and S alone, turn-ons at the best turn-on-rate thresholds
+                if (sigH2_metSig[t]) {
+                    std::vector<std::string> combLbls, combEffLbls;
+                    for (int c = 0; c < n_metsig_combs_; ++c) {
+                        const BestThresh2D& b = best_metSigComb[t][c][rOn];
+                        frontMS[t][c] = extractFrontier2D(out2D_metSigComb[t][c]);
+                        effComb[t][c] = (TH1F*)hTurnOnNum_metSigComb[t][c]->Clone(Form("eff_METSig_%s_%s_%s", sh.c_str(), metsig_comb_short_[c], tag.c_str()));
+                        effComb[t][c]->SetDirectory(nullptr);
+                        effComb[t][c]->Divide(hTurnOnNum_metSigComb[t][c], h_turnOn_denom, 1.0, 1.0, "B");
+                        combLbls.push_back(metSigCombLabel(t, c));
+                        combEffLbls.push_back(metSigCombEffLabel(t, c, b.t1, b.t2, b.eff));
+                    }
+                    drawRateVsEffOverlay({ rveMET[t], rveMS[t], frontMS[t][0], frontMS[t][1] },
+                                         { metsig_met_label_[t], metSigLabel(t), combLbls[0], combLbls[1] },
+                                         msDir + "RateVsEff_" + sh + "_MET_OR_AND_METSignificance.pdf", "",
+                                         kRateVsEffMinRateHz, metsig_rates_hz_[rOn]);
+                    drawTurnOnOverlay({ effMS[t][0], effMS[t][1], effComb[t][0], effComb[t][1] },
+                                      { metSigEffLabel(metsig_met_label_[t], 0, thr_metSig[t][0][rOn], sigEffMS(t, 0, rOn)), effLblS,
+                                        combEffLbls[0], combEffLbls[1] },
+                                      "", msDir + "TurnOn_" + sh + "_MET_OR_AND_METSignificance_" + metsig_rate_names_[rOn] + ".pdf",
+                                      {}, rateLbl, sig_h_metTruthCalo_coarse);
+                    for (int c = 0; c < n_metsig_combs_; ++c) {
+                        printf("  [METSig] %-26s", (std::string(metsig_type_short_[t]) + " MET " + metsig_comb_short_[c] + " S").c_str());
+                        for (int r = 0; r < n_metsig_rates_; ++r) {
+                            const BestThresh2D& b = best_metSigComb[t][c][r];
+                            printf("  %s: %.0f GeV, %.1f, %.2f%%", metsig_rate_names_[r], b.t1, b.t2, 100.0 * b.eff);
+                        }
+                        printf("\n");
+                        delete out2D_metSigComb[t][c].hEff_vsThr_vsR;
+                        delete out2D_metSigComb[t][c].hRate_vsThr_vsR;
+                    }
+                }
+            }
+            if (!sRVE.empty()) {
+                drawRateVsThresholdMulti(sRates, sLbls, "MET significance rate", "MET/#sqrt{#Sigma E_{T}} threshold [#sqrt{GeV}]",
+                                         msDir + "Rate_vs_Threshold_METSignificance_AlgoComparison.pdf", "", "Rate [Hz]",
+                                         metSigRateXMax(sRates));
+                drawRateVsEffOverlay(sRVE, sLbls, msDir + "RateVsEff_METSignificance_AlgoComparison.pdf", "",
+                                     kRateVsEffMinRateHz, metsig_rates_hz_[rOn]);
+                drawTurnOnOverlay(sEffs, sEffLbls, "", msDir + "TurnOn_METSignificance_AlgoComparison_" + metsig_rate_names_[rOn] + ".pdf",
+                                  {}, rateLbl, sig_h_metTruthCalo_coarse);
+            }
+
+            metSigMfLabels.push_back(labels[fileIt]);
+            for (int t = 0; t < n_metsig_types_; ++t) {
+                metSigMfRate[t].push_back(rateMS[t]);
+                for (int k = 0; k < 2; ++k) {
+                    metSigMfRVE[t][k].push_back(metSigOn[t] ? (k ? rveMS[t] : rveMET[t]) : nullptr);
+                    metSigMfEff[t][k].push_back(effMS[t][k]);
+                    metSigMfThr[t][k].push_back(thr_metSig[t][k][rOn]);
+                    metSigMfSigEff[t][k].push_back(sigEffMS(t, k, rOn));
+                }
+                for (int c = 0; c < n_metsig_combs_; ++c) {
+                    metSigMfFront[t][c].push_back(frontMS[t][c]);
+                    metSigMfComb[t][c].push_back(best_metSigComb[t][c][rOn]);
+                }
+            }
+        }
+        for (int t = 0; t < n_metsig_types_; ++t) {
+            delete sigH_metSig[t]; delete backHW_metSig[t];
+            delete hTurnOnNum_metSig[t][0]; delete hTurnOnNum_metSig[t][1];
+            delete sigH2_metSig[t]; delete backHW2_metSig[t];
+            delete hTurnOnNum_metSigComb[t][0]; delete hTurnOnNum_metSigComb[t][1];
+        }
+
+        // --- All BX vs train bulk: rate, rate vs efficiency and 80 kHz turn-on ---
+        // One canvas per MET type with all BX and the train bulk overlaid, then the train-bulk
+        // algorithm comparisons in the curve order / colours of Rate_AlgoComparison,
+        // RateVsEff_overlay and TurnOn_80kHz.
+        if (hasTrainBulk) {
+            const std::string tbTag = Form("BX%dto%d", train_bulk_min_, train_bulk_max_);
+            const std::string tbDir = fDir + "BunchTrain/AllBX_vs_" + tbTag + "/";
+            gSystem->mkdir(tbDir.c_str(), true);
+            TH1F* effAllBX80[nMETTypes] = {
+                eff_gMET_80kHz, eff_gMET_NC_80kHz, eff_gMET_Rms_80kHz, eff_jMET_80kHz,
+                eff_JetMET_80kHz, eff_TowerMET_80kHz, eff_TotalMET_80kHz, eff_GEPJwoJMET_80kHz
+            };
+            TGraph* rveAllBX[nMETTypes] = {
+                out_RateVsEff_gMET.gRate_vsEff,   out_RateVsEff_gMET_NC.gRate_vsEff,   out_RateVsEff_gMET_Rms.gRate_vsEff,
+                out_RateVsEff_jMET.gRate_vsEff,   out_RateVsEff_JetMET.gRate_vsEff,    out_RateVsEff_TowerMET.gRate_vsEff,
+                out_RateVsEff_TotalMET.gRate_vsEff, out_RateVsEff_GEPJwoJMET.gRate_vsEff
+            };
+            std::vector<RateEffOut>  rveTrainBulk;
+            std::vector<TH1F*>       bulkRates, bulkEffs;
+            std::vector<TGraph*>     bulkRVE;
+            std::vector<std::string> bulkLabels, bulkSelLabels;
+            std::vector<double>      bulkThrs;
+            for (int iA = 0; iA < nMETTypes; ++iA) {
+                if (!hasGEPJwoJ && iA == gepJwoJMETTypeIdx) continue;
+                if (hasOverlapRemoval && iA == towerMETTypeIdx) continue;
+                const std::string lblAll  = std::string(metTypeLabel[iA]) + ", all BX";
+                const std::string lblBulk = std::string(metTypeLabel[iA]) + ", " + trainBulkName;
+                const std::string sfx     = std::string(metTypeShort[iA]) + "_AllBX_vs_" + tbTag + ".pdf";
+                rveTrainBulk.push_back(MakeRateVsEff(sig_h_trainBulk_met[iA], back_hw_trainBulk_met[iA]));
+                TGraph* gBulk = rveTrainBulk.back().gRate_vsEff;
+                drawRateVsThresholdMulti({back_hw_byMETType[iA], back_hw_trainBulk_met[iA]}, {lblAll, lblBulk},
+                                         "Rate vs MET threshold", "MET threshold [GeV]",
+                                         tbDir + "Rate_" + sfx, "", "Estimated Background Rate [Hz]");
+                drawRateVsEffOverlay({rveAllBX[iA], gBulk}, {lblAll, lblBulk}, tbDir + "RateVsEff_" + sfx, "");
+                drawTurnOnOverlay({effAllBX80[iA], effTrainBulk80[iA]}, {lblAll, lblBulk},
+                                  "Turn-on at 80 kHz", tbDir + "TurnOn_80kHz_" + sfx,
+                                  {thrAllBX80[iA], thrTrainBulk80[iA]}, "Rate = 80 kHz", sig_h_metTruthCalo_coarse);
+                bulkRates.push_back(back_hw_trainBulk_met[iA]);
+                bulkRVE.push_back(gBulk);
+                bulkEffs.push_back(effTrainBulk80[iA]);
+                bulkLabels.push_back(metTypeLabel[iA]);
+                bulkSelLabels.push_back(lblBulk);
+                bulkThrs.push_back(thrTrainBulk80[iA]);
+            }
+            drawRateVsThresholdMulti(bulkRates, bulkSelLabels, "Rate vs MET threshold", "MET threshold [GeV]",
+                                     tbDir + "Rate_AlgoComparison_" + tbTag + ".pdf", "",
+                                     "Estimated Background Rate [Hz]");
+            drawRateVsEffOverlay(bulkRVE, bulkSelLabels, tbDir + "RateVsEff_overlay_" + tbTag + ".pdf", "");
+            // Selection in the header, not the labels, which already carry the threshold
+            drawTurnOnOverlay(bulkEffs, bulkLabels, "Turn-on at 80 kHz", tbDir + "TurnOn_80kHz_" + tbTag + ".pdf",
+                              bulkThrs, trainBulkName + ", 80 kHz", sig_h_metTruthCalo_coarse);
+            for (auto& r : rveTrainBulk) { delete r.hEff_vsThr; delete r.hRate_vsThr; delete r.gRate_vsEff; }
+        }
+        for (int iA = 0; iA < nMETTypes; ++iA) {
+            delete back_hw_trainBulk_met[iA]; delete sig_h_trainBulk_met[iA];
+            delete h_turnOn_num_trainBulk_80kHz[iA]; delete effTrainBulk80[iA];
+        }
+        delete h_turnOn_denom_trainBulk;
+
         // --- Combined gFEX+GEP rate-vs-eff frontiers ---
         TGraph* frontier_JwoJ_Jet   = extractFrontier2D(out2D_JwoJ_Jet);
         TGraph* frontier_JwoJ_Tower = extractFrontier2D(out2D_JwoJ_Tower);
@@ -7392,7 +8457,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
         }
 
         // --- AOD vs Sim gFEX MET comparison (only for resim ntuples) ---
-        if (hasGFexSimMET) {
+        if (hasGFexAODvsSim) {
             // Distribution overlays: AOD vs Sim
             drawAlgoComparison(sig_h_gMET, back_h_gMET, sig_h_gMET_JwoJAOD, back_h_gMET_JwoJAOD,
                                "gFEX JwoJ (Sim)", "gFEX JwoJ (AOD)",
@@ -7493,6 +8558,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
         eff_GEPJwoJMET_60kHz_vec.push_back(cloneDetached(eff_GEPJwoJMET_60kHz));
         thr_GEPJwoJMET_80kHz_vec.push_back(thr_GEPJwoJMET_80kHz);
         thr_GEPJwoJMET_60kHz_vec.push_back(thr_GEPJwoJMET_60kHz);
+        fileHasGEPJwoJ_vec.push_back(hasGEPJwoJ);
         sig_h_TotalMETX_vec.push_back(cloneDetached(sig_h_TotalMETX));
         back_h_TotalMETX_vec.push_back(cloneDetached(back_h_TotalMETX));
         sig_h_TotalMETY_vec.push_back(cloneDetached(sig_h_TotalMETY));
@@ -7517,6 +8583,13 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
         back_h_jMET_vec.push_back(cloneDetached(back_h_jMET));
         sig_h_metTruthNonInt_vec.push_back(cloneDetached(sig_h_metTruthNonInt));
         back_h_metTruthNonInt_vec.push_back(cloneDetached(back_h_metTruthNonInt));
+        sig_h_metTruthCalo_vec.push_back(cloneDetached(sig_h_metTruthInt));
+        back_h_metTruthCalo_vec.push_back(cloneDetached(back_h_metTruthInt));
+        sig_h_metTruthCaloX_vec.push_back(cloneDetached(sig_h_metTruthCaloX));
+        back_h_metTruthCaloX_vec.push_back(cloneDetached(back_h_metTruthCaloX));
+        sig_h_metTruthCaloY_vec.push_back(cloneDetached(sig_h_metTruthCaloY));
+        back_h_metTruthCaloY_vec.push_back(cloneDetached(back_h_metTruthCaloY));
+        anyTruthCaloXY = anyTruthCaloXY || hasTruthCaloXY;
         back_hw_TotalMET_vec.push_back(cloneDetached(back_hw_TotalMET));
         back_hw_gMET_vec.push_back(cloneDetached(back_hw_gMET));
         back_hw_gMET_NC_vec.push_back(cloneDetached(back_hw_gMET_NC));
@@ -7536,7 +8609,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
         // why these vectors carry their own labels rather than indexing into labels[].
         if (hasMu) {
             std::string cfgKey = signalFiles[fileIt].second + " " + backgroundFiles[fileIt].second;
-            for (const char* rTag : { "r16129", "r16130" })
+            for (const char* rTag : { "r16129", "r16130", "r17879", "r17880" })
                 for (size_t p = cfgKey.find(rTag); p != std::string::npos; p = cfgKey.find(rTag, p))
                     cfgKey.replace(p, 6, "rPU");
             rateVsMuConfigKey.push_back(cfgKey);
@@ -7638,7 +8711,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             sig_h2_nTowersVsThr_vec[iV].push_back(s2);
             back_h2_nTowersVsThr_vec[iV].push_back(b2);
         }
-        if (hasGFexSimMET) {
+        if (hasGFexAODvsSim) {
             sig_h_gMET_JwoJAOD_vec.push_back(cloneDetached(sig_h_gMET_JwoJAOD));
             back_h_gMET_JwoJAOD_vec.push_back(cloneDetached(back_h_gMET_JwoJAOD));
             sig_h_gMET_NCAOD_vec.push_back(cloneDetached(sig_h_gMET_NCAOD));
@@ -7703,6 +8776,21 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                                           back_h_metTruthNonInt_vec[0], kBkgProcLabel,
                                           "Truth MET (NonInt)", "Truth MET_{NonInt} [GeV]",
                                           mDir + "TruthMET_NonInt_SharedBkg.pdf", "");
+        if (sameBackgroundInput && !back_h_metTruthCalo_vec.empty())
+            drawSignalsVsSharedBackground(sig_h_metTruthCalo_vec, labels,
+                                          back_h_metTruthCalo_vec[0], kBkgProcLabel,
+                                          "Truth MET (Calo)", "Truth MET_{Calo} [GeV]",
+                                          mDir + "TruthMET_Calo_SharedBkg.pdf", "", 100.0);
+        if (sameBackgroundInput && anyTruthCaloXY && !back_h_metTruthCaloX_vec.empty()) {
+            drawSignalsVsSharedBackground(sig_h_metTruthCaloX_vec, labels,
+                                          back_h_metTruthCaloX_vec[0], kBkgProcLabel,
+                                          "Truth MET_{x} (Calo)", "Truth MET_{x,Calo} [GeV]",
+                                          mDir + "TruthMET_CaloX_SharedBkg.pdf", "", 100.0);
+            drawSignalsVsSharedBackground(sig_h_metTruthCaloY_vec, labels,
+                                          back_h_metTruthCaloY_vec[0], kBkgProcLabel,
+                                          "Truth MET_{y} (Calo)", "Truth MET_{y,Calo} [GeV]",
+                                          mDir + "TruthMET_CaloY_SharedBkg.pdf", "", 100.0);
+        }
 
         drawRateVsThresholdMulti(back_hw_TotalMET_vec,  labels, "Rate vs Emulated MET threshold",        "MET threshold [GeV]", mDir + "Rate_TotalMET.pdf",        mfSignalName);
         if (anyGEPJwoJ)
@@ -7771,6 +8859,81 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
             for (auto* g : rveGMET_NC)  delete g;
             for (auto* g : rveGMET_Rms) delete g;
             for (auto* g : rveJMET)     delete g;
+        }
+
+        // --- MET significance multi-file overlays (<mDir>METSignificance/): one algorithm per canvas, MET and S per config ---
+        if (fill_met_significance_ && metSigMfLabels.size() > 1) {
+            const int rOn = metsig_turnon_rate_idx_;
+            const std::string msDir   = mDir + "METSignificance/";
+            const std::string rateLbl = Form("Rate = %.0f kHz", metsig_rates_hz_[rOn] / 1e3);
+            gSystem->mkdir(msDir.c_str(), true);
+            bool sameSignalInput = true;
+            for (const auto& sf : signalFiles)
+                if (sf.first != signalFiles[0].first) sameSignalInput = false;
+            TH1F* truthMS = (multipleSignalProcesses || sig_h_metTruthCalo_unscaled_vec.empty())
+                            ? nullptr : sig_h_metTruthCalo_unscaled_vec[0];
+            printf("\n[METSig] threshold / signal efficiency at %s, MET [GeV] vs MET/sqrt(SumET) [sqrt(GeV)]\n", metsig_rate_names_[rOn]);
+            printf("  %-32s %-10s %9s %9s %9s %9s\n", "config", "type", "MET thr", "MET eff", "S thr", "S eff");
+            for (int t = 0; t < n_metsig_types_; ++t)
+                for (size_t i = 0; i < metSigMfLabels.size(); ++i)
+                    if (metSigMfRVE[t][1][i])
+                        printf("  %-32s %-10s %9.1f %8.2f%% %9.2f %8.2f%%\n", metSigMfLabels[i].c_str(), metsig_type_short_[t],
+                               metSigMfThr[t][0][i], 100.0 * metSigMfSigEff[t][0][i], metSigMfThr[t][1][i], 100.0 * metSigMfSigEff[t][1][i]);
+            if (scan_met_or_and_metsig_) {
+                printf("  %-32s %-10s %-4s %9s %9s %9s\n", "config", "type", "comb", "MET thr", "S thr", "eff");
+                for (int t = 0; t < n_metsig_types_; ++t)
+                    for (size_t i = 0; i < metSigMfLabels.size(); ++i)
+                        for (int c = 0; c < n_metsig_combs_; ++c)
+                            if (metSigMfFront[t][c][i])
+                                printf("  %-32s %-10s %-4s %9.0f %9.1f %8.2f%%\n", metSigMfLabels[i].c_str(), metsig_type_short_[t],
+                                       metsig_comb_short_[c], metSigMfComb[t][c][i].t1, metSigMfComb[t][c][i].t2, 100.0 * metSigMfComb[t][c][i].eff);
+            }
+            for (int t = 0; t < n_metsig_types_; ++t) {
+                if (t == metsig_gfex_type_ && sameSignalInput && sameBackgroundInput) continue;   // config-independent: per-file plots cover it
+                const std::string sh = metsig_type_short_[t];
+                std::vector<TGraph*>     rveBoth, rveS;
+                std::vector<TH1F*>       rateS, effBoth;
+                std::vector<std::string> lblBoth, lblS, rateLbls, effLbls;
+                for (size_t i = 0; i < metSigMfLabels.size(); ++i) {
+                    if (!metSigMfRVE[t][1][i]) continue;
+                    for (int k = 0; k < 2; ++k) {
+                        const std::string lbl = metSigMfLabels[i] + ", " + (k ? metSigLabel(t) : std::string(metsig_met_label_[t]));
+                        rveBoth.push_back(metSigMfRVE[t][k][i]);
+                        lblBoth.push_back(lbl);
+                        effBoth.push_back(metSigMfEff[t][k][i]);
+                        effLbls.push_back(metSigEffLabel(lbl, k, metSigMfThr[t][k][i], metSigMfSigEff[t][k][i]));
+                        if (k) lblS.push_back(lbl);
+                    }
+                    rveS.push_back(metSigMfRVE[t][1][i]);
+                    rateS.push_back(metSigMfRate[t][i]);
+                    rateLbls.push_back(metSigMfLabels[i]);
+                }
+                if (rveS.empty()) continue;
+                drawRateVsEffOverlay(rveBoth, lblBoth, msDir + "RateVsEff_" + sh + "_MET_vs_METSignificance_multi.pdf", mfSignalName,
+                                     kRateVsEffMinRateHz, metsig_rates_hz_[rOn]);
+                drawRateVsEffOverlay(rveS, lblS, msDir + "RateVsEff_" + sh + "_METSignificance_multi.pdf", mfSignalName,
+                                     kRateVsEffMinRateHz, metsig_rates_hz_[rOn]);
+                drawRateVsThresholdMulti(rateS, rateLbls, metSigLabel(t) + " rate", metSigLabel(t) + " threshold [#sqrt{GeV}]",
+                                         msDir + "Rate_vs_Threshold_" + sh + "_METSignificance_multi.pdf", "", "Rate [Hz]",
+                                         metSigRateXMax(rateS));
+                drawTurnOnOverlay(effBoth, effLbls, "",
+                                  msDir + "TurnOn_" + sh + "_MET_vs_METSignificance_" + metsig_rate_names_[rOn] + "_multi.pdf",
+                                  {}, rateLbl, truthMS);
+                // MET, S, MET OR S, MET AND S per config
+                if (scan_met_or_and_metsig_) {
+                    std::vector<TGraph*>     rveAll;
+                    std::vector<std::string> lblAll;
+                    for (size_t i = 0; i < metSigMfLabels.size(); ++i) {
+                        if (!metSigMfRVE[t][1][i] || !metSigMfFront[t][0][i]) continue;
+                        TGraph* g[4] = { metSigMfRVE[t][0][i], metSigMfRVE[t][1][i], metSigMfFront[t][0][i], metSigMfFront[t][1][i] };
+                        const std::string l[4] = { metsig_met_label_[t], metSigLabel(t), metSigCombLabel(t, 0), metSigCombLabel(t, 1) };
+                        for (int j = 0; j < 4; ++j) { rveAll.push_back(g[j]); lblAll.push_back(metSigMfLabels[i] + ", " + l[j]); }
+                    }
+                    if (!rveAll.empty())
+                        drawRateVsEffOverlay(rveAll, lblAll, msDir + "RateVsEff_" + sh + "_MET_OR_AND_METSignificance_multi.pdf", mfSignalName,
+                                             kRateVsEffMinRateHz, metsig_rates_hz_[rOn]);
+                }
+            }
         }
 
         // --- GEP vs gFEX comparison, one canvas per config ---
@@ -7878,6 +9041,93 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                               thr_GEPJwoJMET_60kHz_vec, "Rate = 60 kHz", truthOverlay, 0.38, 0.18);
         }
 
+        // --- GEP JwoJ MET for files that carry it, GEP Total MET for the rest: one curve per config ---
+        if (anyGEPJwoJ) {
+            std::vector<TH1F*> sig_best, back_best, back_hw_best, eff80_best, eff60_best;
+            std::vector<double> thr80_best, thr60_best;
+            std::vector<std::string> bestLabels;
+            for (unsigned int i = 0; i < labels.size(); i++) {
+                const bool j = fileHasGEPJwoJ_vec[i];
+                sig_best.push_back(    j ? sig_h_GEPJwoJMET_vec[i]     : sig_h_TotalMET_vec[i]);
+                back_best.push_back(   j ? back_h_GEPJwoJMET_vec[i]    : back_h_TotalMET_vec[i]);
+                back_hw_best.push_back(j ? back_hw_GEPJwoJMET_vec[i]   : back_hw_TotalMET_vec[i]);
+                eff80_best.push_back(  j ? eff_GEPJwoJMET_80kHz_vec[i] : eff_TotalMET_80kHz_vec[i]);
+                eff60_best.push_back(  j ? eff_GEPJwoJMET_60kHz_vec[i] : eff_TotalMET_60kHz_vec[i]);
+                thr80_best.push_back(  j ? thr_GEPJwoJMET_80kHz_vec[i] : thr_TotalMET_80kHz_vec[i]);
+                thr60_best.push_back(  j ? thr_GEPJwoJMET_60kHz_vec[i] : thr_TotalMET_60kHz_vec[i]);
+                bestLabels.push_back(std::string(j ? "GEP JwoJ MET" : "GEP Total MET") + " (" + labels[i] + ")");
+            }
+            drawOverlayMulti(sig_best, back_best, bestLabels, "GEP JwoJ / Total MET", "MET [GeV]",
+                             mDir + "GEPJwoJ_vs_TotalMET.pdf", mfSignalName);
+            drawRateVsThresholdMulti(back_hw_best, bestLabels, "Rate vs GEP JwoJ / Total MET threshold", "MET threshold [GeV]",
+                                     mDir + "Rate_GEPJwoJ_vs_TotalMET.pdf", mfSignalName);
+            drawEffVsThresholdMulti(sig_best, bestLabels, "Signal Efficiency vs GEP JwoJ / Total MET Threshold", "MET threshold [GeV]",
+                                    mDir + "SigEff_vs_Threshold_GEPJwoJ_vs_TotalMET.pdf", mfSignalName);
+            std::vector<TGraph*> rveBest;
+            for (unsigned int i = 0; i < labels.size(); i++) {
+                auto outBest = MakeRateVsEff(sig_best[i], back_hw_best[i]);
+                rveBest.push_back((TGraph*)outBest.gRate_vsEff->Clone(Form("rve_GEPJwoJ_vs_TotalMET_%u", i)));
+            }
+            // Rate vs eff and the 80 kHz turn-on also carry GEP Tower MET for the Total MET files
+            std::vector<std::string> labelsWithTower = bestLabels;
+            std::vector<TH1F*> eff80_withTower = eff80_best;
+            std::vector<double> thr80_withTower = thr80_best;
+            for (unsigned int i = 0; i < labels.size(); i++) {
+                if (fileHasGEPJwoJ_vec[i]) continue;
+                auto outTower = MakeRateVsEff(sig_h_TowerMet_vec[i], back_hw_TowerMET_vec[i]);
+                rveBest.push_back((TGraph*)outTower.gRate_vsEff->Clone(Form("rve_GEPJwoJ_vs_TotalMET_tower_%u", i)));
+                eff80_withTower.push_back(eff_TowerMET_80kHz_vec[i]);
+                thr80_withTower.push_back(thr_TowerMET_80kHz_vec[i]);
+                labelsWithTower.push_back("GEP Tower MET (" + labels[i] + ")");
+            }
+            drawRateVsEffOverlay(rveBest, labelsWithTower, mDir + "RateVsEff_GEPJwoJ_vs_TotalMET_multi.pdf", mfSignalName);
+            for (auto* g : rveBest) delete g;
+            drawTurnOnOverlay(eff80_withTower, labelsWithTower,
+                              "GEP JwoJ / Total MET Turn-on at 80 kHz",
+                              mDir + "TurnOn_80kHz_GEPJwoJ_vs_TotalMET_multi.pdf",
+                              thr80_withTower, "Rate = 80 kHz", truthOverlay, 0.38, 0.18);
+            drawTurnOnOverlay(eff60_best, bestLabels,
+                              "GEP JwoJ / Total MET Turn-on at 60 kHz",
+                              mDir + "TurnOn_60kHz_GEPJwoJ_vs_TotalMET_multi.pdf",
+                              thr60_best, "Rate = 60 kHz", truthOverlay, 0.38, 0.18);
+        }
+
+        // --- One chosen GEP MET type per config (metTypePerFile), e.g. day-0 Tower MET vs nominal Total MET ---
+        if (!metTypePerFile.empty()) {
+            bool typesOK = (metTypePerFile.size() == labels.size());
+            for (const auto& p : metTypePerFile)
+                typesOK = typesOK && (p.first.empty() || p.first == "JetMET" || p.first == "TowerMET" || p.first == "TotalMET");
+            if (!typesOK) {
+                std::cout << "WARNING: metTypePerFile needs one JetMET/TowerMET/TotalMET (or \"\") entry per file — overlay skipped\n";
+            } else {
+                std::vector<TGraph*> rvePick;
+                std::vector<TH1F*> eff80Pick;
+                std::vector<double> thr80Pick;
+                std::vector<std::string> pickLabels;
+                std::string pickTag;
+                for (unsigned int i = 0; i < labels.size(); i++) {
+                    const std::string& t = metTypePerFile[i].first;
+                    if (t.empty()) continue;   // file left out of this overlay
+                    const bool tower = (t == "TowerMET"), jet = (t == "JetMET");
+                    auto out = MakeRateVsEff(tower ? sig_h_TowerMet_vec[i]   : jet ? sig_h_JetMet_vec[i]   : sig_h_TotalMET_vec[i],
+                                             tower ? back_hw_TowerMET_vec[i] : jet ? back_hw_JetMET_vec[i] : back_hw_TotalMET_vec[i]);
+                    rvePick.push_back((TGraph*)out.gRate_vsEff->Clone(Form("rve_metTypePerFile_%u", i)));
+                    eff80Pick.push_back(tower ? eff_TowerMET_80kHz_vec[i] : jet ? eff_JetMET_80kHz_vec[i] : eff_TotalMET_80kHz_vec[i]);
+                    thr80Pick.push_back(tower ? thr_TowerMET_80kHz_vec[i] : jet ? thr_JetMET_80kHz_vec[i] : thr_TotalMET_80kHz_vec[i]);
+                    pickLabels.push_back(metTypePerFile[i].second);
+                    if (!pickTag.empty()) pickTag += "_vs_";
+                    pickTag += t;
+                }
+                if (!rvePick.empty()) {
+                    drawRateVsEffOverlay(rvePick, pickLabels, mDir + "RateVsEff_" + pickTag + "_multi.pdf", mfSignalName);
+                    drawTurnOnOverlay(eff80Pick, pickLabels, "GEP MET Turn-on at 80 kHz",
+                                      mDir + "TurnOn_80kHz_" + pickTag + "_multi.pdf",
+                                      thr80Pick, "Rate = 80 kHz", truthOverlay, 0.38, 0.18);
+                }
+                for (auto* g : rvePick) delete g;
+            }
+        }
+
         // --- Z->mumu dimuon-p_{T} turn-on across configs, one canvas per MET type per rate ---
         if (zmumuLabels.size() > 1) {
             auto makeZmumuLabels = [&](const std::string& algoName) {
@@ -7980,7 +9230,7 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
                 }
                 drawMultVsThresholdOverlay(sJetG, bJetG, multLabels[iV],
                                            "GEP jet multiplicity vs threshold (" + vl + ")",
-                                           "Jet E_{T} threshold [GeV]", "#LTN_{GEP jets}#GT",
+                                           jetThrAxisTitle(allMetEmuUseCalibratedJets(signalFiles)), "#LTN_{GEP jets}#GT",
                                            multDir + "NJets_vs_Threshold_" + vs + "_multi.pdf",
                                            jetThrMax, /*logy=*/false, kJetMultThrYMax, mfSignalName);
                 drawMultVsThresholdOverlay(sTowG, bTowG, multLabels[iV],
@@ -8203,6 +9453,1157 @@ void analyze_files(std::vector<std::pair<std::string, std::string>> signalFiles,
     std::cout << std::flush;
 }
 
+// =====================================================================================
+// ===                               SumET trigger path                                ===
+// =====================================================================================
+// Reads only the GEP / gFEX scalar sums, truth SumET and the background weights, using the same
+// file lists and labels as analyze_files. Each label is an emulator config (jet / tower E_T
+// thresholds, jet-tower OR, PU suppression); SumET carries no tower / jet coefficient.
+//const bool   run_sumet_path_    = true;       // SUEP SumET study
+const bool   run_sumet_path_    = false;      // true = analyze_sumet_files instead of analyze_files
+const double sumet_tob_max_gev_ = 2048.0;    // 13-bit SumET x 0.25 GeV
+const double sumet_tob_sat_gev_ = 2047.75;   // all-ones 13-bit SumET
+const int    n_sumet_bins_      = 512;       // 4 GeV, for thresholds
+const int    sumet_rate_rebin_  = 4;         // 16 GeV points on rate / rate-vs-eff curves
+const int    sumet_dist_max_bins_ = 80;      // distributions: 4 GeV bins merged until at most this many show
+
+// Thresholds / efficiencies are tabulated at every rate; turn-ons and the rate-vs-eff line use 50 kHz
+const int    n_sumet_rates_ = 5;
+const double sumet_rates_hz_[n_sumet_rates_]   = { 20e3, 40e3, 50e3, 60e3, 80e3 };
+const char*  sumet_rate_names_[n_sumet_rates_] = { "20kHz", "40kHz", "50kHz", "60kHz", "80kHz" };
+const int    sumet_turnon_rate_idx_ = 2;   // 50 kHz
+
+// Truth SumET [GeV]: 25 GeV bins to 500, 50 to 1000, 100 to 2000
+const int      n_sumet_turnon_bins_ = 40;
+const Double_t sumet_turnon_bin_edges_[n_sumet_turnon_bins_ + 1] = {
+       0,   25,   50,   75,  100,  125,  150,  175,  200,  225,  250,
+     275,  300,  325,  350,  375,  400,  425,  450,  475,  500,
+     550,  600,  650,  700,  750,  800,  850,  900,  950, 1000,
+    1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900, 2000
+};
+// Truth H_T turn-ons (turn-on rate only, truth SumET bins): AntiKt4TruthDressedWZ jets with E_T above this [GeV],
+// all eta, as truth_ht_jet_min_et_ in largeRJetAnalysisCore.h
+const double sumet_truth_ht_jet_min_et_ = 15.0;
+
+// gFEX first, so turn-on ratios read against gFEX JwoJ
+const int   n_sumet_types_        = 6;
+const int   first_gep_sumet_type_ = 3;
+const int   gep_total_sumet_type_ = 5;
+const char* sumet_type_short_[n_sumet_types_] = {
+    "gFEX_JwoJ_SumET", "gFEX_NoiseCut_SumET", "gFEX_Rms_SumET",
+    "GEP_TowerSumET",  "GEP_JetSumET",        "GEP_TotalSumET"
+};
+const char* sumet_type_label_[n_sumet_types_] = {
+    "gFEX JwoJ #Sigma E_{T}", "gFEX NoiseCut #Sigma E_{T}", "gFEX Rms #Sigma E_{T}",
+    "GEP Tower #Sigma E_{T}", "GEP Jet #Sigma E_{T}",       "GEP Total #Sigma E_{T}"
+};
+
+// Per-event sums in sumet_type order. The emulator masks SumET to 13 bits, so Total is
+// saturated once Tower + Jet reach that range; a Tower or Jet sum wrapping alone is not visible.
+void sumETValues(const double gfex[3], const double gep[3], double v[n_sumet_types_], bool& saturated) {
+    for (int g = 0; g < 3; ++g) v[g] = gfex[g];
+    v[3] = gep[0];   // SumTowerET
+    v[4] = gep[1];   // SumJetET
+    saturated = (gep[0] + gep[1] >= sumet_tob_max_gev_);
+    v[5] = saturated ? sumet_tob_sat_gev_ : gep[2];
+}
+
+// Highest threshold any curve keeps above the rate floor, rounded up to 100 GeV
+double sumETRateXMax(const std::vector<TH1F*>& backs) {
+    double xMax = 100.0;
+    for (TH1F* h : backs) {
+        const int n = h->GetNbinsX();
+        for (int b = n; b >= 1; --b)
+            if (h->Integral(b, n) >= kRateVsThrMinRateHz) { xMax = std::max(xMax, h->GetBinLowEdge(b + 1)); break; }
+    }
+    return std::min(sumet_tob_max_gev_, 100.0 * std::ceil(1.1 * xMax / 100.0));
+}
+
+// Detached, rebinned copy; the draw helpers normalize in place
+TH1F* sumETRebinnedClone(TH1F* h, int rebin, const std::string& suffix) {
+    TH1F* c = (TH1F*)h->Clone((std::string(h->GetName()) + suffix).c_str());
+    c->SetDirectory(nullptr);
+    c->Rebin(rebin);
+    return c;
+}
+
+// Upper edge of the last filled bin over all histograms, rounded up to 20 GeV
+double sumETDistXMax(const std::vector<TH1F*>& hs) {
+    double xMax = 20.0;
+    for (TH1F* h : hs)
+        for (int b = h->GetNbinsX(); b >= 1; --b)
+            if (h->GetBinContent(b) > 0.0) { xMax = std::max(xMax, h->GetBinLowEdge(b + 1)); break; }
+    return std::min(sumet_tob_max_gev_, 20.0 * std::ceil(xMax / 20.0));
+}
+
+// Distribution copy shown over [0, xMax], 4 GeV bins merged until at most sumet_dist_max_bins_ show
+TH1F* sumETDistClone(TH1F* h, double xMax, const std::string& suffix) {
+    int rebin = 1;
+    while (xMax / (h->GetBinWidth(1) * rebin) > sumet_dist_max_bins_ && n_sumet_bins_ % (2 * rebin) == 0) rebin *= 2;
+    TH1F* c = sumETRebinnedClone(h, rebin, suffix);
+    c->GetXaxis()->SetRangeUser(0.0, xMax - 1e-6);
+    return c;
+}
+
+// Turn-ons against truth SumET; drawTurnOnOverlay is fixed to the 400 GeV MET axis
+void drawSumETTurnOnOverlay(const std::vector<TH1F*>& effs, const std::vector<std::string>& labels,
+                            const std::string& rateLabel, const std::string& outputPath,
+                            TH1F* truthDist = nullptr, const char* xTitle = "Truth Calo #Sigma E_{T} [GeV]") {
+    if (effs.empty()) return;
+    const int mcols[] = { kBlack, kP10Red, kP10Blue, kP10Green, kP10Violet, kP10Orange, kP10Cyan, kP10Brown,
+                          kP10Ash, kP10Yellow, kP8Pink, kP8Blue, kP6Grape, kP8Azure, kP6Red, kP6Violet };
+    const Style_t mkstyles[] = { 20, 21, 22, 23, 29, 33, 34, 47, 43, 45, 39, 41, 48, 49, 24, 25 };
+    const int nMcols = 16;
+    std::vector<TurnOnCurve> curves;
+    for (size_t i = 0; i < effs.size(); ++i) {
+        if (!effs[i]) continue;
+        TurnOnCurve tc;
+        tc.h = effs[i]; tc.label = labels[i];
+        tc.color = mcols[i % nMcols]; tc.marker = mkstyles[i % nMcols];
+        curves.push_back(tc);
+    }
+    // Ratio reference: the first curve, else the first with any efficiency. An all-zero reference
+    // leaves the ratio pad empty, and the x axis is only drawn there.
+    int ref = 0;
+    for (size_t i = 0; i < curves.size(); ++i)
+        if (curves[i].h->GetMaximum() > 0.0) { ref = (int)i; break; }
+    if (ref != 0)
+        std::cout << "  [SumET] " << curves[0].label << " has zero efficiency — ratio taken to "
+                  << curves[ref].label << " (" << outputPath << ")\n";
+    TurnOnOpts opts;
+    opts.xTitle         = xTitle;
+    opts.yTitle         = "Signal Efficiency";
+    opts.legendHeader   = rateLabel;
+    opts.headerTextSize = 0.045;
+    opts.headerX        = 0.90;
+    opts.headerY        = gProcLabel.empty() ? 0.915 : 0.890;   // as drawTurnOnOverlay
+    opts.refIndex       = ref;
+    opts.refShortName   = (ref == 0) ? "first" : "";   // "Ratio" when the reference is not the first curve
+    opts.spectrum       = truthDist;
+    opts.xMax           = sumet_turnon_bin_edges_[n_sumet_turnon_bins_];
+    opts.legendMargin   = 0.10;
+    opts.legendFit      = true;
+    DrawTurnOnWithRatio(curves, opts, outputPath.c_str());
+}
+
+// --- Resim gFEX MET vs SumET scatter plots ---
+// JwoJ hard term (MHT = |gMHX, gMHY|) and the total MET of each algorithm, against that algorithm's
+// SumET. NoiseCut and Rms have no hard term. MHT needs HERNTupler output with gMHX/gMHY.
+const int    n_gfex_met_sumet_types_ = 4;
+const char*  gfex_met_sumet_short_[n_gfex_met_sumet_types_] = { "JwoJ_MHT", "JwoJ_MET", "NoiseCut_MET", "Rms_MET" };
+const char*  gfex_met_sumet_ylabel_[n_gfex_met_sumet_types_] = {
+    "gFEX JwoJ hard-term MET (MHT)", "gFEX JwoJ MET", "gFEX NoiseCut MET", "gFEX Rms MET" };
+const char*  gfex_met_sumet_xlabel_[n_gfex_met_sumet_types_] = {
+    "gFEX JwoJ #Sigma E_{T}", "gFEX JwoJ #Sigma E_{T}", "gFEX NoiseCut #Sigma E_{T}", "gFEX Rms #Sigma E_{T}" };
+const int    gfex_met_sumet_sumIdx_[n_gfex_met_sumet_types_] = { 0, 0, 1, 2 };   // SumET of gFEX type
+const int    n_gfex_scatter_xbins_ = 210;     // 4 GeV, SumET to 840 GeV (12-bit cap 819 GeV)
+const double gfex_scatter_xmax_    = 840.0;
+const int    n_gfex_scatter_ybins_ = 105;     // 4 GeV, MET to 420 GeV
+const double gfex_scatter_ymax_    = 420.0;
+
+// Unit-normalized COLZ, log z, dashed MET = SumET line; values past the axes go in the last bin
+void drawGFexMETvsSumET(TH2F* h, int p, double fracMetGtSum, const std::string& path, bool background) {
+    if (!h || h->Integral() <= 0.0) return;
+    BkgProcLabel* bkgProc = background ? new BkgProcLabel() : nullptr;
+    TH2F* c = (TH2F*)h->Clone((std::string(h->GetName()) + "_draw").c_str());
+    c->SetDirectory(nullptr);
+    c->Scale(1.0 / c->Integral());
+    double zMin = 1.0;
+    for (int bx = 1; bx <= c->GetNbinsX(); ++bx)
+        for (int by = 1; by <= c->GetNbinsY(); ++by)
+            if (c->GetBinContent(bx, by) > 0.0) zMin = std::min(zMin, c->GetBinContent(bx, by));
+    c->SetMinimum(zMin);
+    c->GetXaxis()->SetTitle(Form("%s [GeV]", gfex_met_sumet_xlabel_[p]));
+    c->GetYaxis()->SetTitle(Form("%s [GeV]", gfex_met_sumet_ylabel_[p]));
+    c->GetZaxis()->SetTitle("Fraction of Events");
+    gStyle->SetPalette(1);
+    TCanvas cv(("cGFexMETvsSumET_" + std::string(h->GetName())).c_str(), "", 700, 600);
+    cv.SetLogz();
+    cv.SetRightMargin(0.17); cv.SetLeftMargin(0.14);
+    cv.SetBottomMargin(0.14); cv.SetTicks(1, 1);
+    c->Draw("COLZ");
+    const double d = std::min(gfex_scatter_xmax_, gfex_scatter_ymax_);
+    TLine diag(0.0, 0.0, d, d);
+    diag.SetLineColor(kBlack); diag.SetLineStyle(2); diag.SetLineWidth(2);
+    diag.Draw("SAME");
+    TLegend leg(0.40, 0.70, 0.80, 0.84);
+    leg.SetBorderSize(0); leg.SetFillStyle(0); leg.SetTextSize(0.032);
+    leg.AddEntry(&diag, "MET = #Sigma E_{T}", "l");
+    leg.AddEntry((TObject*)nullptr, Form("MET > #Sigma E_{T}: %.3g%%", 100.0 * fracMetGtSum), "");
+    leg.Draw();
+    DrawATLASLabel();
+    cv.SaveAs(path.c_str());
+    delete c;
+    delete bkgProc;
+}
+
+// --- <SumET> vs bunch-train position (distFrontBunchTrain, trainPosAxis* binning of the MET path) ---
+// Profiles of the plotted (clamped) SumET of each sumet type; resim gFEX and GEP on separate canvases.
+// zeroFloor = false: y range from the points (may be negative), dashed line at 0.
+void drawSumETvsTrainPos(const std::vector<TProfile*>& profs, const std::vector<std::string>& labels,
+                         const std::string& outputPath, bool background,
+                         const std::string& yTitle = "#LT#Sigma E_{T}#GT [GeV]", bool zeroFloor = true) {
+    if (profs.empty()) return;
+    BkgProcLabel* bkgProc = background ? new BkgProcLabel() : nullptr;
+    TCanvas c("cSumETvsTrainPos", "", 700, 600);
+    gPad->SetLeftMargin(0.16); gPad->SetBottomMargin(0.14); gPad->SetTicks(1, 1);
+    const int     mcols[]    = { kBlack, kP10Red, kP10Blue };
+    const Style_t mkstyles[] = { 20, 21, 22 };
+    double yMax = zeroFloor ? 0.0 : -1e30, yMin = 1e30;
+    bool anyFilled = false;
+    for (TProfile* p : profs)
+        for (int b = 1; b <= p->GetNbinsX(); ++b)
+            if (p->GetBinEntries(b) > 0) {
+                anyFilled = true;
+                yMax = std::max(yMax, p->GetBinContent(b) + p->GetBinError(b));
+                yMin = std::min(yMin, p->GetBinContent(b) - p->GetBinError(b));
+            }
+    if (!anyFilled || (zeroFloor && yMax <= 0.0)) {
+        std::cout << "  [SumET vs train pos] empty — " << outputPath << " skipped\n";
+        delete bkgProc;
+        return;
+    }
+    const double span = std::max(yMax - yMin, 1e-3);
+    const double yLo  = zeroFloor ? 0.0 : yMin - 0.15 * span;
+    const double yHi  = zeroFloor ? 1.5 * yMax : yMax + 0.6 * span;   // legend headroom
+    TLegend leg(0.45, 0.70, 0.90, 0.84);
+    leg.SetBorderSize(0); leg.SetFillStyle(0); leg.SetTextSize(0.032);
+    for (size_t i = 0; i < profs.size(); ++i) {
+        TProfile* p = profs[i];
+        p->SetLineColor(mcols[i % 3]);   p->SetLineWidth(2);
+        p->SetMarkerColor(mcols[i % 3]); p->SetMarkerStyle(mkstyles[i % 3]); p->SetMarkerSize(0.8);
+        p->SetTitle((";Distance from bunch-train front [BCID];" + yTitle).c_str());
+        p->SetMinimum(yLo);
+        p->SetMaximum(yHi);
+        p->Draw(i == 0 ? "E1 P" : "E1 P SAME");
+        leg.AddEntry(p, labels[i].c_str(), "lp");
+    }
+    TLine zero(trainPosAxisMin, 0.0, trainPosAxisMax, 0.0);
+    zero.SetLineColor(kGray + 2); zero.SetLineStyle(2);
+    if (!zeroFloor && yLo < 0.0 && yHi > 0.0) zero.Draw("SAME");
+    leg.Draw();
+    gPad->RedrawAxis();
+    c.cd(); DrawATLASLabel(); c.SaveAs(outputPath.c_str());
+    delete bkgProc;
+}
+
+// <min> and <mean> gFEX tower E_T per event vs train position (LAr pulse-shape undershoot), all towers and
+// without the FCAL. Reads all towers of every event, so only the first file fills them when all files share
+// the same inputs (gFEX is config-independent).
+const bool   fill_gtower_min_vs_trainpos_ = true;
+// gFexEmulatedTowersTree Et is 200 MeV counts / 1000 (HERNTupler divides counts as if MeV): x200 -> GeV.
+// Set to 1.0 once HERNTupler writes GeV, as in makeMETEventDisplays.C
+const double gfex_tower_et_scale_ = 200.0;
+const double gfex_fcal_min_abs_eta_ = 3.2;   // gFEX FCAL towers: |eta| 3.2-4.9
+const int    n_gtower_stat_types_ = 4;
+const char*  gtower_stat_short_[n_gtower_stat_types_] = { "MinTowerEt", "MeanTowerEt", "MinTowerEt_NoFCAL", "MeanTowerEt_NoFCAL" };
+const char*  gtower_stat_ytitle_[n_gtower_stat_types_] = {
+    "#LTmin gTower E_{T}#GT per event [GeV]", "#LTmean gTower E_{T}#GT per event [GeV]",
+    "#LTmin gTower E_{T}#GT per event [GeV]", "#LTmean gTower E_{T}#GT per event [GeV]" };
+const char*  gtower_stat_label_[n_gtower_stat_types_] = {
+    "gFEX towers (200 MeV), all", "gFEX towers (200 MeV), all",
+    "gFEX towers (200 MeV), |eta| < 3.2 (no FCAL)", "gFEX towers (200 MeV), |eta| < 3.2 (no FCAL)" };
+
+// --- gFEX SumET debug printouts (JZ0 resim JwoJ saturation at 819 GeV and spike below 16 GeV) ---
+// Per-event lines and per-sample tallies in TOB counts. gFEX inputs do not depend on the emulator
+// config, so only the first file prints when every file shares the same inputs.
+const bool   debug_sumet_gfex_       = true;
+const int    debug_sumet_first_n_    = 10;     // other events printed per sample
+const int    debug_sumet_max_sat_    = 30;     // saturated nominal JwoJ events printed per sample
+const int    debug_sumet_max_low_    = 10;     // nominal JwoJ < debug_sumet_low_gev_ events printed per sample
+const int    debug_sumet_max_met_gt_ = 20;     // MET > SumET events printed per sample and gFEX type (all counted)
+const double debug_sumet_low_gev_    = 16.0;   // first distribution bin
+const double gfex_sumet_lsb_gev_     = 0.2;    // gXE TOB LSB
+const long   gfex_sumet_sat_counts_  = 4095;   // 12-bit all-ones = 819 GeV
+const long   debug_sumet_top_counts_ = 4064;   // every count from here up is tallied
+
+// One gFEX SumET [GeV] in TOB counts
+struct SumETGFexDebug {
+    Long64_t n = 0, nNeg = 0, nZero = 0, nLow = 0, nNearSat = 0, nSat = 0, nOver = 0, nNonInt = 0;
+    double   w = 0.0, wLow = 0.0, wSat = 0.0;
+    double   vMin = 1e30, vMax = -1e30;
+    std::map<long, Long64_t> low, top;   // count -> events
+    void Fill(double gev, double weight) {
+        ++n; w += weight;
+        vMin = std::min(vMin, gev); vMax = std::max(vMax, gev);
+        if (gev < 0.0) { ++nNeg; return; }   // GepOutputReader reset value -1 MeV
+        const double c  = gev / gfex_sumet_lsb_gev_;
+        const long   ci = std::lround(c);
+        if (std::fabs(c - ci) > 1e-3) ++nNonInt;
+        if (ci == 0) ++nZero;
+        if (gev < debug_sumet_low_gev_) { ++nLow; wLow += weight; ++low[ci]; }
+        if (ci >= debug_sumet_top_counts_) ++top[ci];
+        if (ci > gfex_sumet_sat_counts_)       ++nOver;
+        else if (ci == gfex_sumet_sat_counts_) { ++nSat; wSat += weight; }
+        else if (ci >= debug_sumet_top_counts_) ++nNearSat;
+    }
+    void Print(const std::string& name) const {
+        if (n == 0) { printf("  [SumET dbg] %-22s no events\n", name.c_str()); return; }
+        printf("  [SumET dbg] %-22s n %lld  min %.4f max %.4f GeV  neg %lld  zero %lld  <%.0f GeV %lld (w %.3g%%)"
+               "  =%ld %lld (w %.3g%%)  [%ld,%ld) %lld  >%ld %lld  non-integer %lld\n",
+               name.c_str(), (long long)n, vMin, vMax, (long long)nNeg, (long long)nZero, debug_sumet_low_gev_,
+               (long long)nLow, w > 0.0 ? 100.0 * wLow / w : 0.0, gfex_sumet_sat_counts_, (long long)nSat,
+               w > 0.0 ? 100.0 * wSat / w : 0.0, debug_sumet_top_counts_, gfex_sumet_sat_counts_,
+               (long long)nNearSat, gfex_sumet_sat_counts_, (long long)nOver, (long long)nNonInt);
+        const std::map<long, Long64_t>* maps[2] = { &low, &top };
+        const char* mapName[2] = { "low counts", "top counts" };
+        for (int m = 0; m < 2; ++m) {
+            if (maps[m]->empty()) continue;
+            printf("  [SumET dbg]     %s (count:events)", mapName[m]);
+            for (const auto& kv : *maps[m]) printf(" %ld:%lld", kv.first, (long long)kv.second);
+            printf("\n");
+        }
+    }
+};
+
+// SumET distributions, rates, fixed-rate thresholds, rate vs efficiency and turn-ons vs truth SumET.
+// Per-file: every sum on one canvas. Multi-file: one GEP sum per canvas, one curve per config label.
+void analyze_sumet_files(std::vector<std::pair<std::string, std::string>> signalFiles,
+                         std::vector<std::pair<std::string, std::string>> backgroundFiles,
+                         std::vector<std::string> labels,
+                         std::string outputDir,
+                         std::string signalName = "", std::string overlayDir = "multiFileOverlays/multiFileOverlay_MET/",
+                         std::vector<std::string> signalNames = {}) {
+    if (backgroundFiles.size() != signalFiles.size() || labels.size() != signalFiles.size()) {
+        std::cerr << "[SumET] signalFiles, backgroundFiles and labels must be the same length\n";
+        return;
+    }
+    if (useBinomialRates)
+        std::cout << "[SumET] useBinomialRates is not applied in this path: rates are collision rates\n";
+
+    // Process label and gFEX reference curve on the overlays need one process / one input pair
+    bool multipleSignalProcesses = false, sameInputs = true;
+    for (const auto& sf : signalFiles) {
+        if (getSampleTag(sf.first) != getSampleTag(signalFiles[0].first)) multipleSignalProcesses = true;
+        if (sf.first != signalFiles[0].first) sameInputs = false;
+    }
+    for (const auto& bf : backgroundFiles)
+        if (bf.first != backgroundFiles[0].first) sameInputs = false;
+
+    // Kept per processed file for the multi-file overlays, indexed [type] then file
+    std::vector<std::string> mfLabels;
+    std::vector<TH1F*>   mfSigH[n_sumet_types_], mfBackH[n_sumet_types_], mfBackRate[n_sumet_types_];
+    std::vector<TGraph*> mfRVE[n_sumet_types_];
+    std::vector<TH1F*>   mfEff[n_sumet_types_][n_sumet_rates_];
+    std::vector<double>  mfThr[n_sumet_types_][n_sumet_rates_], mfSigEff[n_sumet_types_][n_sumet_rates_];
+    TH1F* mfTruthDist = nullptr;
+    // Truth H_T turn-ons at the turn-on rate, per file (nullptr where the signal input has no truth jets)
+    std::vector<TH1F*> mfEffHT[n_sumet_types_];
+    TH1F* mfTruthHTDist = nullptr;
+    bool  mfHasTruthHT  = false;
+    const std::string truthHTTitle = Form("Truth H_{T} (jets E_{T} > %.0f GeV) [GeV]", sumet_truth_ht_jet_min_et_);
+
+    for (size_t fileIt = 0; fileIt < signalFiles.size(); ++fileIt) {
+        std::cout << "[SumET] Processing file " << fileIt << ": " << labels[fileIt] << "\n";
+        ChainSource* sigF   = nullptr; ChainSource* backF   = nullptr;
+        ChainSource* sigEmu = nullptr; ChainSource* backEmu = nullptr;
+        if (use_unmerged_inputs_) {
+            ChainSource::OpenUnmergedPair(signalFiles[fileIt].first, signalFiles[fileIt].second,
+                                          met_emu_inputs_per_file_, sigF, sigEmu);
+            ChainSource::OpenUnmergedPair(backgroundFiles[fileIt].first, backgroundFiles[fileIt].second,
+                                          met_emu_inputs_per_file_, backF, backEmu);
+        } else {
+            sigF    = ChainSource::Open(signalFiles[fileIt].first.c_str());
+            backF   = ChainSource::Open(backgroundFiles[fileIt].first.c_str());
+            sigEmu  = ChainSource::Open(signalFiles[fileIt].second.c_str());
+            backEmu = ChainSource::Open(backgroundFiles[fileIt].second.c_str());
+        }
+        if (!sigF || sigF->IsZombie() || !backF || backF->IsZombie() ||
+            !sigEmu || sigEmu->IsZombie() || !backEmu || backEmu->IsZombie()) {
+            std::cerr << "[SumET] cannot open file pair " << fileIt << " (" << labels[fileIt] << ") — skipped\n";
+            continue;
+        }
+
+        TTree* metSig   = (TTree*)sigEmu->Get("metTree");
+        TTree* metBack  = (TTree*)backEmu->Get("metTree");
+        TTree* truthSig = (TTree*)sigF->Get("metTruthTree");
+        TTree* evtBack  = (TTree*)backF->Get("eventInfoTree");
+        // Nominal gFEX = resimulated when present, else AOD, as in analyze_files
+        const char* gSimName[3] = { "gFexMETJwoJSimTree", "gFexMETNoiseCutSimTree", "gFexMETRmsSimTree" };
+        const char* gAODName[3] = { "gFexMETTree",        "gFexMETNoiseCutTree",    "gFexMETRmsTree" };
+        TTree* gSig[3];
+        TTree* gBack[3];
+        bool hasGFexSim = true;
+        for (int g = 0; g < 3; ++g) {
+            gSig[g]  = (TTree*)sigF->Get(gSimName[g]);
+            gBack[g] = (TTree*)backF->Get(gSimName[g]);
+            if (!gSig[g] || !gBack[g]) hasGFexSim = false;
+        }
+        if (!hasGFexSim)
+            for (int g = 0; g < 3; ++g) {
+                gSig[g]  = (TTree*)sigF->Get(gAODName[g]);
+                gBack[g] = (TTree*)backF->Get(gAODName[g]);
+            }
+        bool haveInputs = metSig && metBack && truthSig && evtBack;
+        for (int g = 0; g < 3; ++g) haveInputs = haveInputs && gSig[g] && gBack[g];
+        haveInputs = haveInputs && metSig->FindBranch("SumTowerET")  && metSig->FindBranch("SumJetET")
+                                && metBack->FindBranch("SumTowerET") && metBack->FindBranch("SumJetET");
+        if (!haveInputs) {
+            std::cerr << "[SumET] missing trees or SumTowerET / SumJetET branches for " << labels[fileIt] << " — skipped\n";
+            sigF->Close(); backF->Close(); sigEmu->Close(); backEmu->Close();
+            continue;
+        }
+        std::cout << "  gFEX SumET from " << (hasGFexSim ? "resimulated" : "AOD") << " trees\n";
+        if (metSig->GetEntries() != truthSig->GetEntries() || metBack->GetEntries() != evtBack->GetEntries())
+            std::cout << "  WARNING: emulation / input entry mismatch (sig " << metSig->GetEntries() << " vs "
+                      << truthSig->GetEntries() << ", bkg " << metBack->GetEntries() << " vs "
+                      << evtBack->GetEntries() << ") — events are paired by index\n";
+
+        // --- Branches ---
+        const char* gepBranch[3] = { "SumTowerET", "SumJetET", "SumET" };
+        double sigGEP[3]  = { 0.0, 0.0, 0.0 }, backGEP[3]  = { 0.0, 0.0, 0.0 };
+        double sigGFex[3] = { 0.0, 0.0, 0.0 }, backGFex[3] = { 0.0, 0.0, 0.0 };
+        for (int k = 0; k < 3; ++k) {
+            metSig->SetBranchAddress(gepBranch[k],  &sigGEP[k]);
+            metBack->SetBranchAddress(gepBranch[k], &backGEP[k]);
+            gSig[k]->SetBranchAddress("gSumET",  &sigGFex[k]);
+            gBack[k]->SetBranchAddress("gSumET", &backGFex[k]);
+        }
+        double sigTruthSumET = 0.0;
+        truthSig->SetBranchAddress("metTruthIntSumET", &sigTruthSumET);
+        std::vector<double>* weightsBack = nullptr;
+        int  jzSliceBack  = -1;
+        bool passHSTPBack = true;
+        // Background slices normalized to the sum of weights of the events actually read (GEP-only migration)
+        const std::array<double, 10> bkgWeightRescale = backgroundWeightRescaleByJZSlice(evtBack);
+        evtBack->SetBranchAddress("eventWeights",  &weightsBack);
+        evtBack->SetBranchAddress("sampleJZSlice", &jzSliceBack);
+        evtBack->SetBranchAddress("passHSTP",      &passHSTPBack);
+
+        // Bunch-train position [0] signal / [1] background, -1 = unknown
+        TTree* evtSig = (TTree*)sigF->Get("eventInfoTree");
+        int trainPos[2] = { -1, -1 };
+        const bool hasTrainPos = evtSig && evtSig->FindBranch("distFrontBunchTrain") && evtBack->FindBranch("distFrontBunchTrain");
+        if (hasTrainPos) {
+            evtSig->SetBranchAddress("distFrontBunchTrain",  &trainPos[0]);
+            evtBack->SetBranchAddress("distFrontBunchTrain", &trainPos[1]);
+        } else {
+            std::cout << "  [SumET] no distFrontBunchTrain in eventInfoTree — <SumET> vs train position skipped\n";
+        }
+        // All BX vs train bulk (compare_train_bulk_): signal and background both cut to the bulk
+        const bool hasTrainBulk = compare_train_bulk_ && hasTrainPos;
+        auto inTrainBulk = [](int pos) { return pos >= train_bulk_min_ && pos <= train_bulk_max_; };
+
+        // gFEX emulated tower E_T [0] signal / [1] background, for <min gTower E_T> vs train position
+        TTree* gTwrTree[2] = { nullptr, nullptr };
+        std::vector<double>* gTwrEt[2]  = { nullptr, nullptr };
+        std::vector<double>* gTwrEta[2] = { nullptr, nullptr };
+        if (fill_gtower_min_vs_trainpos_ && hasTrainPos && (fileIt == 0 || !sameInputs)) {
+            gTwrTree[0] = (TTree*)sigF->Get("gFexEmulatedTowersTree");
+            gTwrTree[1] = (TTree*)backF->Get("gFexEmulatedTowersTree");
+            for (int s = 0; s < 2; ++s) {
+                if (gTwrTree[s] && gTwrTree[s]->FindBranch("Et") && gTwrTree[s]->FindBranch("Eta")) {
+                    gTwrTree[s]->SetBranchAddress("Et",  &gTwrEt[s]);
+                    gTwrTree[s]->SetBranchAddress("Eta", &gTwrEta[s]);
+                } else {
+                    gTwrTree[s] = nullptr;
+                    std::cout << "  [SumET] no gFexEmulatedTowersTree Et / Eta in the " << (s ? "background" : "signal")
+                              << " input — gTower E_T vs train position skipped for it\n";
+                }
+            }
+        }
+
+        // Resim gFEX MET [s][JwoJ, NoiseCut, Rms] and JwoJ hard-term components, [0] signal / [1] background
+        double simMET[2][3] = {};
+        double simMHX[2] = { -999.0, -999.0 }, simMHY[2] = { -999.0, -999.0 };
+        const bool hasSimMHT = hasGFexSim && gSig[0]->FindBranch("gMHX") && gBack[0]->FindBranch("gMHX");
+        if (hasGFexSim) {
+            TTree** sim[2] = { gSig, gBack };
+            for (int s = 0; s < 2; ++s) {
+                for (int g = 0; g < 3; ++g) sim[s][g]->SetBranchAddress("gMET", &simMET[s][g]);
+                if (hasSimMHT) {
+                    sim[s][0]->SetBranchAddress("gMHX", &simMHX[s]);
+                    sim[s][0]->SetBranchAddress("gMHY", &simMHY[s]);
+                }
+            }
+            if (!hasSimMHT)
+                std::cout << "  [SumET] no gMHX/gMHY in gFexMETJwoJSimTree (HERNTupler output predates them) — JwoJ MHT vs SumET skipped\n";
+        }
+
+        // Debug-only inputs, [0] signal / [1] background; resim gFEX only
+        const bool dbgThisFile = debug_sumet_gfex_ && hasGFexSim && (fileIt == 0 || !sameInputs);
+        if (debug_sumet_gfex_ && !hasGFexSim)
+            std::cout << "  [SumET dbg] no resim gFEX trees for " << labels[fileIt] << " — debug printouts skipped\n";
+        TTree* dbgEvt[2] = { nullptr, evtBack };
+        TTree* dbgTruthBack = nullptr;
+        double dbgBackTruthSumET = -1.0;
+        int    dbgRun[2] = { -1, -1 }, dbgEvtNum[2] = { -1, -1 };
+        float  dbgMu[2]  = { -1.0f, -1.0f };
+        if (dbgThisFile) {
+            dbgEvt[0]    = evtSig;
+            dbgTruthBack = (TTree*)backF->Get("metTruthTree");
+            for (int s = 0; s < 2; ++s) {
+                if (dbgEvt[s]) {
+                    if (dbgEvt[s]->FindBranch("gepRunNumberOut"))               dbgEvt[s]->SetBranchAddress("gepRunNumberOut",   &dbgRun[s]);
+                    if (dbgEvt[s]->FindBranch("gepEventNumberOut"))             dbgEvt[s]->SetBranchAddress("gepEventNumberOut", &dbgEvtNum[s]);
+                    if (dbgEvt[s]->FindBranch("actualInteractionsPerCrossing")) dbgEvt[s]->SetBranchAddress("actualInteractionsPerCrossing", &dbgMu[s]);
+                }
+            }
+            if (dbgTruthBack) dbgTruthBack->SetBranchAddress("metTruthIntSumET", &dbgBackTruthSumET);
+        }
+
+        // Signal truth jets for the truth H_T turn-ons
+        TTree* truthJetsSig = (TTree*)sigF->Get("truthAntiKt4TruthDressedWZJets");
+        std::vector<double>* sigTruthJetEt = nullptr;
+        if (truthJetsSig) truthJetsSig->SetBranchAddress("Et", &sigTruthJetEt);
+        else std::cout << "  [SumET] no truthAntiKt4TruthDressedWZJets in the signal input — truth H_T turn-ons skipped\n";
+
+        if (pruneUnusedBranches) {   // after the last SetBranchAddress
+            sigF->DisableUnusedBranches(printPrunedBranches);
+            backF->DisableUnusedBranches(printPrunedBranches);
+            sigEmu->DisableUnusedBranches(printPrunedBranches);
+            backEmu->DisableUnusedBranches(printPrunedBranches);
+        }
+
+        // --- Histograms ---
+        const std::string tag = "SumET_" + std::to_string(fileIt);
+        auto clampSumET = [](double x) { return std::min(std::max(x, 0.0), sumet_tob_max_gev_ - 1e-9); };
+        auto detach = [](TH1F* h) { h->SetDirectory(nullptr); return h; };
+        TH1F* sigH[n_sumet_types_];
+        TH1F* backHW[n_sumet_types_];
+        TH1F* hTurnOnNum[n_sumet_types_][n_sumet_rates_];
+        for (int t = 0; t < n_sumet_types_; ++t) {
+            sigH[t]   = detach(new TH1F(Form("sig_h_%s_%s",   sumet_type_short_[t], tag.c_str()), "", n_sumet_bins_, 0.0, sumet_tob_max_gev_));
+            backHW[t] = detach(new TH1F(Form("back_hw_%s_%s", sumet_type_short_[t], tag.c_str()), "", n_sumet_bins_, 0.0, sumet_tob_max_gev_));
+            backHW[t]->Sumw2();
+            for (int r = 0; r < n_sumet_rates_; ++r)
+                hTurnOnNum[t][r] = detach(new TH1F(Form("h_turnOn_num_%s_%s_%s", sumet_type_short_[t], sumet_rate_names_[r], tag.c_str()),
+                                                   "", n_sumet_turnon_bins_, sumet_turnon_bin_edges_));
+        }
+        TH1F* hTurnOnDen = detach(new TH1F(("h_turnOn_den_" + tag).c_str(), "", n_sumet_turnon_bins_, sumet_turnon_bin_edges_));
+        // Truth H_T turn-ons, turn-on rate only
+        TH1F* hTurnOnNumHT[n_sumet_types_];
+        for (int t = 0; t < n_sumet_types_; ++t)
+            hTurnOnNumHT[t] = detach(new TH1F(Form("h_turnOnHT_num_%s_%s", sumet_type_short_[t], tag.c_str()),
+                                              "", n_sumet_turnon_bins_, sumet_turnon_bin_edges_));
+        TH1F* hTurnOnDenHT = detach(new TH1F(("h_turnOnHT_den_" + tag).c_str(), "", n_sumet_turnon_bins_, sumet_turnon_bin_edges_));
+        // All BX vs train bulk: train-bulk sums and turn-on (turn-on rate only)
+        TH1F* sigHBulk[n_sumet_types_];
+        TH1F* backHWBulk[n_sumet_types_];
+        TH1F* hTurnOnNumBulk[n_sumet_types_];
+        for (int t = 0; t < n_sumet_types_; ++t) {
+            sigHBulk[t]   = detach(new TH1F(Form("sig_h_trainBulk_%s_%s",   sumet_type_short_[t], tag.c_str()), "", n_sumet_bins_, 0.0, sumet_tob_max_gev_));
+            backHWBulk[t] = detach(new TH1F(Form("back_hw_trainBulk_%s_%s", sumet_type_short_[t], tag.c_str()), "", n_sumet_bins_, 0.0, sumet_tob_max_gev_));
+            backHWBulk[t]->Sumw2();
+            hTurnOnNumBulk[t] = detach(new TH1F(Form("h_turnOn_num_trainBulk_%s_%s", sumet_type_short_[t], tag.c_str()),
+                                                "", n_sumet_turnon_bins_, sumet_turnon_bin_edges_));
+        }
+        TH1F* hTurnOnDenBulk = detach(new TH1F(("h_turnOn_den_trainBulk_" + tag).c_str(), "", n_sumet_turnon_bins_, sumet_turnon_bin_edges_));
+        Long64_t nSigBulk = 0, nBackBulk = 0;
+        Long64_t nPassBulk[n_sumet_types_] = {};
+
+        // Resim gFEX MET vs SumET [s][gfex_met_sumet type]; skipped below when the value is the -1 MeV / -999 reset
+        TH2F*  hMETvsSumET[2][n_gfex_met_sumet_types_] = {};
+        double wMETvsSumET[2][n_gfex_met_sumet_types_] = {}, wMETgtSumET[2][n_gfex_met_sumet_types_] = {};
+        if (hasGFexSim)
+            for (int s = 0; s < 2; ++s)
+                for (int p = 0; p < n_gfex_met_sumet_types_; ++p) {
+                    if (p == 0 && !hasSimMHT) continue;
+                    hMETvsSumET[s][p] = new TH2F(Form("h2_%s_vs_SumET_%s_%s", gfex_met_sumet_short_[p], s ? "back" : "sig", tag.c_str()), "",
+                                                 n_gfex_scatter_xbins_, 0.0, gfex_scatter_xmax_, n_gfex_scatter_ybins_, 0.0, gfex_scatter_ymax_);
+                    hMETvsSumET[s][p]->SetDirectory(nullptr);
+                    if (s) hMETvsSumET[s][p]->Sumw2();
+                }
+        // <SumET> vs bunch-train position [s][sumet type], from the plotted (clamped) values
+        TProfile* pSumETvsTrainPos[2][n_sumet_types_] = {};
+        Long64_t  nTrainPosSkipped[2] = {};
+        if (hasTrainPos)
+            for (int s = 0; s < 2; ++s)
+                for (int t = 0; t < n_sumet_types_; ++t) {
+                    if (t < first_gep_sumet_type_ && !hasGFexSim) continue;   // resim gFEX only
+                    pSumETvsTrainPos[s][t] = new TProfile(Form("p_%s_vs_trainPos_%s_%s", sumet_type_short_[t], s ? "back" : "sig", tag.c_str()), "",
+                                                          nTrainPosBins, trainPosAxisMin, trainPosAxisMax);
+                    pSumETvsTrainPos[s][t]->SetDirectory(nullptr);
+                }
+        auto fillSumETvsTrainPos = [&](int s, const double val[n_sumet_types_], double w) {
+            if (!hasTrainPos) return;
+            if (trainPos[s] < trainPosAxisMin || trainPos[s] >= trainPosAxisMax) { ++nTrainPosSkipped[s]; return; }
+            for (int t = 0; t < n_sumet_types_; ++t)
+                if (pSumETvsTrainPos[s][t]) pSumETvsTrainPos[s][t]->Fill(trainPos[s], clampSumET(val[t]), w);
+        };
+        // Per-event min / mean gFEX tower E_T vs bunch-train position [s][gtower_stat type]
+        TProfile* pGTowerVsTrainPos[2][n_gtower_stat_types_] = {};
+        Long64_t  nGTowerEmpty[2] = {};
+        for (int s = 0; s < 2; ++s)
+            if (gTwrTree[s])
+                for (int k = 0; k < n_gtower_stat_types_; ++k) {
+                    pGTowerVsTrainPos[s][k] = new TProfile(Form("p_g%s_vs_trainPos_%s_%s", gtower_stat_short_[k], s ? "back" : "sig", tag.c_str()), "",
+                                                           nTrainPosBins, trainPosAxisMin, trainPosAxisMax);
+                    pGTowerVsTrainPos[s][k]->SetDirectory(nullptr);
+                }
+        auto fillGTowerMin = [&](int s, Long64_t i, double w) {
+            if (!gTwrTree[s] || trainPos[s] < trainPosAxisMin || trainPos[s] >= trainPosAxisMax) return;
+            gTwrTree[s]->GetEntry(i);
+            if (!gTwrEt[s] || gTwrEt[s]->empty() || !gTwrEta[s] || gTwrEta[s]->size() != gTwrEt[s]->size()) { ++nGTowerEmpty[s]; return; }
+            double minAll = 1e30, minNoFCAL = 1e30, sumAll = 0.0, sumNoFCAL = 0.0;
+            size_t nNoFCAL = 0;
+            for (size_t k = 0; k < gTwrEt[s]->size(); ++k) {
+                const double et = (*gTwrEt[s])[k] * gfex_tower_et_scale_;
+                minAll = std::min(minAll, et);
+                sumAll += et;
+                if (std::fabs((*gTwrEta[s])[k]) < gfex_fcal_min_abs_eta_) {
+                    minNoFCAL = std::min(minNoFCAL, et);
+                    sumNoFCAL += et;
+                    ++nNoFCAL;
+                }
+            }
+            pGTowerVsTrainPos[s][0]->Fill(trainPos[s], minAll, w);
+            pGTowerVsTrainPos[s][1]->Fill(trainPos[s], sumAll / gTwrEt[s]->size(), w);
+            if (nNoFCAL > 0) {
+                pGTowerVsTrainPos[s][2]->Fill(trainPos[s], minNoFCAL, w);
+                pGTowerVsTrainPos[s][3]->Fill(trainPos[s], sumNoFCAL / nNoFCAL, w);
+            }
+        };
+
+        // gfex is resim SumET after gfex_resim_sumet_scale_
+        auto fillGFexMETvsSumET = [&](int s, const double gfex[3], double w) {
+            const double mht = (simMHX[s] == -999.0 || simMHY[s] == -999.0) ? -1.0
+                             : std::sqrt(simMHX[s] * simMHX[s] + simMHY[s] * simMHY[s]);
+            const double met[n_gfex_met_sumet_types_] = { mht, simMET[s][0], simMET[s][1], simMET[s][2] };
+            for (int p = 0; p < n_gfex_met_sumet_types_; ++p) {
+                const double sum = gfex[gfex_met_sumet_sumIdx_[p]];
+                if (!hMETvsSumET[s][p] || met[p] < 0.0 || sum < 0.0) continue;
+                hMETvsSumET[s][p]->Fill(std::min(sum, gfex_scatter_xmax_ - 1e-6), std::min(met[p], gfex_scatter_ymax_ - 1e-6), w);
+                wMETvsSumET[s][p] += w;
+                if (met[p] > sum) wMETgtSumET[s][p] += w;
+            }
+        };
+
+        // gfex is resim SumET after gfex_resim_sumet_scale_; s = 0 signal, 1 background
+        const char* dbgName[3]   = { "JwoJ", "NoiseCut", "Rms" };
+        const char* dbgNameUC[3] = { "JWOJ", "NOISECUT", "RMS" };
+        SumETGFexDebug dbgStats[2][3];                 // [s][JwoJ, NoiseCut, Rms]
+        Long64_t dbgNPrinted[2][3] = {};               // [s][other, saturated, low]
+        Long64_t dbgNMetGtSum[2][3] = {};              // [s][JwoJ, NoiseCut, Rms]
+        auto debugSumETEvent = [&](int s, Long64_t i, const double gfex[3], const double gep[3], double truth, double w) {
+            for (int g = 0; g < 3; ++g) {
+                dbgStats[s][g].Fill(gfex[g], w);
+                // both >= 0: -1 MeV is the GepOutputReader no-TOB reset
+                if (simMET[s][g] >= 0.0 && gfex[g] >= 0.0 && simMET[s][g] > gfex[g] && dbgNMetGtSum[s][g]++ < debug_sumet_max_met_gt_)
+                    printf("  [SUMET DBG] %s RESIM %s MET > SUMET: I %lld RUN %d EVT %d MU %.1f | MET %.2f GEV > SUMET %.2f GEV (STORED SUMET %.4f GEV)\n",
+                           s ? "BKG" : "SIG", dbgNameUC[g], (long long)i, dbgRun[s], dbgEvtNum[s], dbgMu[s],
+                           simMET[s][g], gfex[g], gfex[g] / gfex_resim_sumet_scale_);
+            }
+            const bool sat = std::lround(gfex[0] / gfex_sumet_lsb_gev_) >= gfex_sumet_sat_counts_;
+            const bool low = gfex[0] < debug_sumet_low_gev_;
+            const char* why = nullptr;
+            if (sat && dbgNPrinted[s][1] < debug_sumet_max_sat_)      { why = "SAT";   ++dbgNPrinted[s][1]; }
+            else if (low && dbgNPrinted[s][2] < debug_sumet_max_low_) { why = "LOW";   ++dbgNPrinted[s][2]; }
+            else if (!sat && !low && dbgNPrinted[s][0] < debug_sumet_first_n_) { why = "OTHER"; ++dbgNPrinted[s][0]; }
+            if (!why) return;
+            printf("  [SumET dbg] %s %-5s i %lld run %d evt %d mu %.1f trainPos %d w %.3g | resim MET / SumET [GeV]"
+                   " JwoJ %.2f / %.2f  NC %.2f / %.2f  Rms %.2f / %.2f | JwoJ SumET stored %.4f x%g, %.2f cnt"
+                   " | GEP Twr %.1f Jet %.1f Tot %.1f | truth %.1f\n",
+                   s ? "bkg" : "sig", why, (long long)i, dbgRun[s], dbgEvtNum[s], dbgMu[s], trainPos[s], w,
+                   simMET[s][0], gfex[0], simMET[s][1], gfex[1], simMET[s][2], gfex[2],
+                   gfex[0] / gfex_resim_sumet_scale_, gfex_resim_sumet_scale_, gfex[0] / gfex_sumet_lsb_gev_,
+                   gep[0], gep[1], gep[2], truth);
+        };
+
+        // --- Background: eventInfoTree first, so rejected events cost one small read ---
+        const Long64_t nBack = std::min(metBack->GetEntries(), evtBack->GetEntries());
+        double wAllBack = 0.0, wSatBack = 0.0;
+        double v[n_sumet_types_];
+        bool saturated = false;
+        for (Long64_t i = 0; i < nBack; ++i) {
+            if (printIOProgress && i % progressEvery == 0)
+                std::cout << "  [SumET] background " << i << " / " << nBack << "\n" << std::flush;
+            evtBack->GetEntry(i);
+            if (!keepBackgroundEvent(passHSTPBack, jzSliceBack, weightsBack)) continue;
+            if (!weightsBack || weightsBack->empty()) continue;
+            const double w = rescaledBackgroundWeight(weightsBack->at(0), bkgWeightRescale, jzSliceBack);
+            metBack->GetEntry(i);
+            for (int g = 0; g < 3; ++g) gBack[g]->GetEntry(i);
+            if (hasGFexSim) for (int g = 0; g < 3; ++g) backGFex[g] *= gfex_resim_sumet_scale_;
+            if (hasGFexSim) fillGFexMETvsSumET(1, backGFex, w);
+            if (dbgThisFile) {
+                if (dbgTruthBack) dbgTruthBack->GetEntry(i);
+                debugSumETEvent(1, i, backGFex, backGEP, dbgBackTruthSumET, w);
+            }
+            sumETValues(backGFex, backGEP, v, saturated);
+            for (int t = 0; t < n_sumet_types_; ++t) backHW[t]->Fill(clampSumET(v[t]), w);
+            if (hasTrainBulk && inTrainBulk(trainPos[1])) {
+                ++nBackBulk;
+                for (int t = 0; t < n_sumet_types_; ++t) backHWBulk[t]->Fill(clampSumET(v[t]), w);
+            }
+            fillSumETvsTrainPos(1, v, w);
+            fillGTowerMin(1, i, w);
+            wAllBack += w;
+            if (saturated) wSatBack += w;
+        }
+        // Each curve to targetTotalRateHz at threshold 0, as normalizeRateHist in analyze_files
+        double rateScale = 1.0;
+        for (int t = 0; t < n_sumet_types_; ++t) {
+            const double atZero = backHW[t]->Integral();
+            const double scale  = (normalizeRateToTarget && atZero > 0.0) ? targetTotalRateHz / atZero : 1.0;
+            backHW[t]->Scale(scale);
+            if (t == gep_total_sumet_type_) rateScale = scale;
+        }
+        double thr[n_sumet_types_][n_sumet_rates_];
+        for (int t = 0; t < n_sumet_types_; ++t)
+            for (int r = 0; r < n_sumet_rates_; ++r)
+                thr[t][r] = findThreshold(backHW[t], sumet_rates_hz_[r]);
+        // All BX vs train bulk: each curve to targetTotalRateHz over its own weight, threshold at the turn-on rate
+        double thrBulk[n_sumet_types_] = {};
+        if (hasTrainBulk)
+            for (int t = 0; t < n_sumet_types_; ++t) {
+                const double atZero = backHWBulk[t]->Integral();
+                if (normalizeRateToTarget && atZero > 0.0) backHWBulk[t]->Scale(targetTotalRateHz / atZero);
+                thrBulk[t] = findThreshold(backHWBulk[t], sumet_rates_hz_[sumet_turnon_rate_idx_]);
+            }
+
+        // --- Signal ---
+        const Long64_t nSig = std::min(metSig->GetEntries(), truthSig->GetEntries());
+        Long64_t nSatSig = 0;
+        Long64_t nPass[n_sumet_types_][n_sumet_rates_] = {};
+        for (Long64_t i = 0; i < nSig; ++i) {
+            metSig->GetEntry(i);
+            truthSig->GetEntry(i);
+            for (int g = 0; g < 3; ++g) gSig[g]->GetEntry(i);
+            if (hasGFexSim) for (int g = 0; g < 3; ++g) sigGFex[g] *= gfex_resim_sumet_scale_;
+            if (hasGFexSim) fillGFexMETvsSumET(0, sigGFex, 1.0);
+            if (evtSig && (hasTrainPos || dbgThisFile)) evtSig->GetEntry(i);
+            if (dbgThisFile) debugSumETEvent(0, i, sigGFex, sigGEP, sigTruthSumET, 1.0);
+            sumETValues(sigGFex, sigGEP, v, saturated);
+            fillSumETvsTrainPos(0, v, 1.0);
+            fillGTowerMin(0, i, 1.0);
+            if (saturated) ++nSatSig;
+            hTurnOnDen->Fill(sigTruthSumET);
+            for (int t = 0; t < n_sumet_types_; ++t) {
+                sigH[t]->Fill(clampSumET(v[t]));
+                for (int r = 0; r < n_sumet_rates_; ++r)
+                    if (v[t] > thr[t][r]) { hTurnOnNum[t][r]->Fill(sigTruthSumET); ++nPass[t][r]; }
+            }
+            if (hasTrainBulk && inTrainBulk(trainPos[0])) {
+                ++nSigBulk;
+                hTurnOnDenBulk->Fill(sigTruthSumET);
+                for (int t = 0; t < n_sumet_types_; ++t) {
+                    sigHBulk[t]->Fill(clampSumET(v[t]));
+                    if (v[t] > thrBulk[t]) { hTurnOnNumBulk[t]->Fill(sigTruthSumET); ++nPassBulk[t]; }
+                }
+            }
+            if (truthJetsSig) {
+                truthJetsSig->GetEntry(i);
+                double truthHT = 0.0;
+                if (sigTruthJetEt)
+                    for (double et : *sigTruthJetEt) if (et > sumet_truth_ht_jet_min_et_) truthHT += et;
+                hTurnOnDenHT->Fill(truthHT);
+                for (int t = 0; t < n_sumet_types_; ++t)
+                    if (v[t] > thr[t][sumet_turnon_rate_idx_]) hTurnOnNumHT[t]->Fill(truthHT);
+            }
+        }
+        TH1F* eff[n_sumet_types_][n_sumet_rates_];
+        for (int t = 0; t < n_sumet_types_; ++t)
+            for (int r = 0; r < n_sumet_rates_; ++r) {
+                eff[t][r] = detach((TH1F*)hTurnOnNum[t][r]->Clone(Form("eff_%s_%s_%s", sumet_type_short_[t], sumet_rate_names_[r], tag.c_str())));
+                eff[t][r]->Divide(hTurnOnNum[t][r], hTurnOnDen, 1.0, 1.0, "B");
+            }
+        TH1F* effHT[n_sumet_types_] = {};
+        if (truthJetsSig)
+            for (int t = 0; t < n_sumet_types_; ++t) {
+                effHT[t] = detach((TH1F*)hTurnOnNumHT[t]->Clone(Form("effHT_%s_%s", sumet_type_short_[t], tag.c_str())));
+                effHT[t]->Divide(hTurnOnNumHT[t], hTurnOnDenHT, 1.0, 1.0, "B");
+            }
+        auto sigEff = [&](int t, int r) { return nSig > 0 ? double(nPass[t][r]) / nSig : 0.0; };
+        // All BX vs train bulk: turn-on efficiencies and integrated efficiency over the train-bulk signal
+        TH1F* effBulk[n_sumet_types_] = {};
+        if (hasTrainBulk)
+            for (int t = 0; t < n_sumet_types_; ++t) {
+                effBulk[t] = detach((TH1F*)hTurnOnNumBulk[t]->Clone(Form("eff_trainBulk_%s_%s", sumet_type_short_[t], tag.c_str())));
+                effBulk[t]->Divide(hTurnOnNumBulk[t], hTurnOnDenBulk, 1.0, 1.0, "B");
+            }
+        auto sigEffBulk = [&](int t) { return nSigBulk > 0 ? double(nPassBulk[t]) / nSigBulk : 0.0; };
+        const std::string trainBulkName = Form("BX %d-%d", train_bulk_min_, train_bulk_max_);
+
+        printf("  [SumET] Total SumET saturated (Tower + Jet >= %.0f GeV): signal %lld / %lld (%.3g%%),"
+               " background %.4g Hz of %.4g Hz\n", sumet_tob_max_gev_, (long long)nSatSig, (long long)nSig,
+               nSig > 0 ? 100.0 * nSatSig / nSig : 0.0, wSatBack * rateScale, wAllBack * rateScale);
+        printf("  [SumET] %-22s", "threshold / sig. eff.");
+        for (int r = 0; r < n_sumet_rates_; ++r) printf("  %18s", sumet_rate_names_[r]);
+        printf("\n");
+        for (int t = 0; t < n_sumet_types_; ++t) {
+            printf("  [SumET] %-22s", sumet_type_short_[t]);
+            for (int r = 0; r < n_sumet_rates_; ++r) printf("  %7.1f GeV %5.1f%%", thr[t][r], 100.0 * sigEff(t, r));
+            printf("\n");
+        }
+        if (hasTrainBulk) {
+            // Rate above x [Hz], partial bin as findThreshold
+            auto rateAbove = [](TH1F* h, double x) {
+                const int n = h->GetNbinsX(), b = h->FindFixBin(x);
+                if (b > n) return 0.0;
+                if (b < 1) return h->Integral(0, n + 1);
+                const double lo = h->GetBinLowEdge(b), wd = h->GetBinWidth(b);
+                return h->Integral(b + 1, n + 1) + h->GetBinContent(b) * std::max(0.0, (lo + wd - x) / wd);
+            };
+            const int r = sumet_turnon_rate_idx_;
+            printf("  [SumET train bulk] %s: signal %lld / %lld, background %lld / %lld events\n", trainBulkName.c_str(),
+                   (long long)nSigBulk, (long long)nSig, (long long)nBackBulk,
+                   (long long)backHW[gep_total_sumet_type_]->GetEntries());
+            printf("  [SumET train bulk] %s threshold [GeV] and sig. eff. [%%], all BX vs %s; last column = %s rate at the all-BX threshold [kHz]\n",
+                   sumet_rate_names_[r], trainBulkName.c_str(), trainBulkName.c_str());
+            printf("  [SumET train bulk] %-22s %8s %8s %8s %8s %10s\n", "type", "thr all", "thr bulk", "eff all", "eff bulk", "R bulk");
+            for (int t = 0; t < n_sumet_types_; ++t)
+                printf("  [SumET train bulk] %-22s %8.1f %8.1f %8.2f %8.2f %10.1f\n", sumet_type_short_[t],
+                       thr[t][r], thrBulk[t], 100.0 * sigEff(t, r), 100.0 * sigEffBulk(t),
+                       1e-3 * rateAbove(backHWBulk[t], thr[t][r]));
+        }
+        if (dbgThisFile) {
+            printf("  [SumET dbg] resim gFEX SumET in %.0f MeV counts (x%g applied), background = %s\n",
+                   1000.0 * gfex_sumet_lsb_gev_, gfex_resim_sumet_scale_, rateSampleName().c_str());
+            for (int s = 0; s < 2; ++s) {
+                for (int g = 0; g < 3; ++g) dbgStats[s][g].Print(std::string(s ? "bkg " : "sig ") + dbgName[g]);
+                printf("  [SumET dbg] %s resim MET > SumET (both >= 0):", s ? "bkg" : "sig");
+                for (int g = 0; g < 3; ++g)
+                    printf("  %s %lld / %lld", dbgName[g], (long long)dbgNMetGtSum[s][g], (long long)dbgStats[s][g].n);
+                printf("\n");
+            }
+            std::cout << std::flush;
+        }
+
+        // --- Per-file plots ---
+        const std::string sigPath = signalFiles[fileIt].second;
+        const std::string sigBase = sigPath.substr(sigPath.rfind('/') + 1);
+        const std::string fDir    = outputDir + "sumETPlots/" + sigBase.substr(0, sigBase.rfind('.')) + "_" + labels[fileIt] + "/";
+        gSystem->mkdir(fDir.c_str(), true);
+        std::string fileSignalName = ProcLabelFromPath(signalFiles[fileIt].first);
+        if (fileSignalName.empty())
+            fileSignalName = (fileIt < signalNames.size() && !signalNames[fileIt].empty()) ? signalNames[fileIt] : signalName;
+        gProcLabel = fileSignalName;
+        SetPileupFromPath(signalFiles[fileIt].first + " " + signalFiles[fileIt].second);
+
+        const std::vector<std::string> typeLabels(sumet_type_label_, sumet_type_label_ + n_sumet_types_);
+        std::vector<TH1F*>   rateHists;
+        std::vector<TGraph*> rveGraphs;
+        for (int t = 0; t < n_sumet_types_; ++t) {
+            const std::string lbl = sumet_type_label_[t];
+            const double xMaxD = sumETDistXMax({ sigH[t], backHW[t] });
+            TH1F* sigD  = sumETDistClone(sigH[t],   xMaxD, "_dist");
+            TH1F* backD = sumETDistClone(backHW[t], xMaxD, "_dist");
+            drawOverlay(sigD, backD, lbl, lbl + " [GeV]", fDir + sumet_type_short_[t] + ".pdf");
+            delete sigD; delete backD;
+            TH1F* sigR  = sumETRebinnedClone(sigH[t],   sumet_rate_rebin_, "_rate");
+            TH1F* backR = sumETRebinnedClone(backHW[t], sumet_rate_rebin_, "_rate");
+            rateHists.push_back(backR);
+            rveGraphs.push_back(MakeRateVsEff(sigR, backR).gRate_vsEff);
+        }
+        {
+            std::vector<TH1F*> gepSigs, gepBacks, gepAll;
+            std::vector<std::string> gepLbls;
+            for (int t = first_gep_sumet_type_; t < n_sumet_types_; ++t) { gepAll.push_back(sigH[t]); gepAll.push_back(backHW[t]); }
+            const double xMaxCmp = sumETDistXMax(gepAll);
+            for (int t = first_gep_sumet_type_; t < n_sumet_types_; ++t) {
+                gepSigs.push_back(sumETDistClone(sigH[t],   xMaxCmp, "_cmp"));
+                gepBacks.push_back(sumETDistClone(backHW[t], xMaxCmp, "_cmp"));
+                gepLbls.push_back(sumet_type_label_[t]);
+            }
+            drawOverlayMulti(gepSigs, gepBacks, gepLbls, "GEP #Sigma E_{T} comparison", "#Sigma E_{T} [GeV]",
+                             fDir + "SumET_GEP_Comparison.pdf", fileSignalName, /*nLegCols=*/2, /*yMaxScale=*/200.0);
+        }
+        {
+            const std::string scDir = fDir + "gFEX_MET_vs_SumET/";
+            gSystem->mkdir(scDir.c_str(), true);
+            for (int s = 0; s < 2; ++s)
+                for (int p = 0; p < n_gfex_met_sumet_types_; ++p) {
+                    if (!hMETvsSumET[s][p]) continue;
+                    const double frac = wMETvsSumET[s][p] > 0.0 ? wMETgtSumET[s][p] / wMETvsSumET[s][p] : 0.0;
+                    printf("  [SumET] resim gFEX %-12s %s: MET > SumET in %.3g%% of events\n",
+                           gfex_met_sumet_short_[p], s ? "bkg" : "sig", 100.0 * frac);
+                    drawGFexMETvsSumET(hMETvsSumET[s][p], p, frac,
+                                       scDir + "gFEX_" + gfex_met_sumet_short_[p] + "_vs_SumET_" + (s ? "background" : "signal") + ".pdf", s == 1);
+                    delete hMETvsSumET[s][p];
+                }
+        }
+        if (hasTrainPos) {
+            const std::string tpDir = fDir + "SumET_vs_TrainPosition/";
+            gSystem->mkdir(tpDir.c_str(), true);
+            for (int s = 0; s < 2; ++s) {
+                if (nTrainPosSkipped[s] > 0)
+                    std::cout << "  [SumET] " << (s ? "background" : "signal") << " events with train position unknown or outside ["
+                              << trainPosAxisMin << ", " << trainPosAxisMax << "): " << nTrainPosSkipped[s] << "\n";
+                const std::string sample = s ? "background" : "signal";
+                for (int grp = 0; grp < 2; ++grp) {   // 0 = resim gFEX, 1 = GEP
+                    std::vector<TProfile*> profs;
+                    std::vector<std::string> lbls;
+                    for (int t = grp ? first_gep_sumet_type_ : 0; t < (grp ? n_sumet_types_ : first_gep_sumet_type_); ++t)
+                        if (pSumETvsTrainPos[s][t]) { profs.push_back(pSumETvsTrainPos[s][t]); lbls.push_back(sumet_type_label_[t]); }
+                    drawSumETvsTrainPos(profs, lbls, tpDir + (grp ? "GEP" : "gFEX") + "_SumET_vs_TrainPosition_" + sample + ".pdf", s == 1);
+                }
+                for (int t = 0; t < n_sumet_types_; ++t) delete pSumETvsTrainPos[s][t];
+                if (gTwrTree[s] && nGTowerEmpty[s] > 0)
+                    std::cout << "  [SumET] " << sample << " events with no (or mismatched) gFEX tower Et / Eta: " << nGTowerEmpty[s] << "\n";
+                for (int k = 0; k < n_gtower_stat_types_; ++k) {
+                    if (!pGTowerVsTrainPos[s][k]) continue;
+                    drawSumETvsTrainPos({ pGTowerVsTrainPos[s][k] }, { gtower_stat_label_[k] },
+                                        tpDir + "gFEX_" + gtower_stat_short_[k] + "_vs_TrainPosition_" + sample + ".pdf", s == 1,
+                                        gtower_stat_ytitle_[k], /*zeroFloor=*/false);
+                    delete pGTowerVsTrainPos[s][k];
+                }
+            }
+        }
+        drawRateVsThresholdMulti(rateHists, typeLabels, "#Sigma E_{T} rate", "#Sigma E_{T} threshold [GeV]",
+                                 fDir + "Rate_vs_Threshold_SumET_AlgoComparison.pdf", "", "Rate [Hz]",
+                                 sumETRateXMax(rateHists));
+        drawRateVsEffOverlay(rveGraphs, typeLabels, fDir + "RateVsEff_SumET_AlgoComparison.pdf", "",
+                             kRateVsEffMinRateHz, sumet_rates_hz_[sumet_turnon_rate_idx_]);
+        TH1F* truthDist = detach((TH1F*)hTurnOnDen->Clone(("h_truthSumET_" + tag).c_str()));
+        {
+            const int r = sumet_turnon_rate_idx_;
+            std::vector<TH1F*> effs;
+            std::vector<std::string> lbls;
+            for (int t = 0; t < n_sumet_types_; ++t) {
+                effs.push_back(eff[t][r]);
+                lbls.push_back(std::string(sumet_type_label_[t]) + Form(" (thr=%.1f GeV) [#varepsilon_{int}=%.3f]", thr[t][r], sigEff(t, r)));
+            }
+            drawSumETTurnOnOverlay(effs, lbls, Form("Rate = %.0f kHz", sumet_rates_hz_[r] / 1e3),
+                                   fDir + "TurnOn_SumET_AlgoComparison_" + sumet_rate_names_[r] + ".pdf", truthDist);
+        }
+        // --- All BX vs train bulk: rate, rate vs efficiency and turn-on at the turn-on rate ---
+        // Per sum: all BX against the train bulk; then the train-bulk gFEX vs GEP comparison.
+        if (hasTrainBulk) {
+            const int r = sumet_turnon_rate_idx_;
+            const std::string tbTag   = Form("BX%dto%d", train_bulk_min_, train_bulk_max_);
+            const std::string tbDir   = fDir + "BunchTrain/AllBX_vs_" + tbTag + "/";
+            const std::string rateLbl = Form("Rate = %.0f kHz", sumet_rates_hz_[r] / 1e3);
+            const std::string rateKHz = Form("%.0f kHz", sumet_rates_hz_[r] / 1e3);
+            gSystem->mkdir(tbDir.c_str(), true);
+            auto withThr = [](const std::string& lbl, double t, double e) {
+                return lbl + Form(" (thr=%.1f GeV) [#varepsilon_{int}=%.3f]", t, e);
+            };
+            std::vector<RateEffOut>  rveBulk;
+            std::vector<TH1F*>       bulkRates, bulkSigs, bulkEffs;
+            std::vector<TGraph*>     bulkRVE;
+            std::vector<std::string> bulkRVELbls, bulkEffLbls;
+            for (int t = 0; t < n_sumet_types_; ++t) {
+                const std::string lbl     = sumet_type_label_[t];
+                const std::string lblAll  = lbl + ", all BX";
+                const std::string lblBulk = lbl + ", " + trainBulkName;
+                const std::string cmp     = "_AllBX_vs_" + tbTag + ".pdf";
+                TH1F* sigR  = sumETRebinnedClone(sigHBulk[t],   sumet_rate_rebin_, "_rate");
+                TH1F* backR = sumETRebinnedClone(backHWBulk[t], sumet_rate_rebin_, "_rate");
+                rveBulk.push_back(MakeRateVsEff(sigR, backR));
+                TGraph* gBulk = rveBulk.back().gRate_vsEff;
+                drawRateVsThresholdMulti({ rateHists[t], backR }, { "All BX", trainBulkName }, lbl + " rate",
+                                         lbl + " threshold [GeV]", tbDir + "Rate_vs_Threshold_" + sumet_type_short_[t] + cmp,
+                                         "", "Rate [Hz]", sumETRateXMax({ rateHists[t], backR }));
+                drawRateVsEffOverlay({ rveGraphs[t], gBulk }, { lblAll, lblBulk },
+                                     tbDir + "RateVsEff_" + sumet_type_short_[t] + cmp, "",
+                                     kRateVsEffMinRateHz, sumet_rates_hz_[r]);
+                drawSumETTurnOnOverlay({ eff[t][r], effBulk[t] },
+                                       { withThr(lblAll, thr[t][r], sigEff(t, r)), withThr(lblBulk, thrBulk[t], sigEffBulk(t)) },
+                                       rateLbl, tbDir + "TurnOn_" + sumet_type_short_[t] + "_" + sumet_rate_names_[r] + cmp, truthDist);
+                bulkRates.push_back(backR);
+                bulkSigs.push_back(sigR);
+                bulkRVE.push_back(gBulk);
+                bulkRVELbls.push_back(lblBulk);
+                bulkEffs.push_back(effBulk[t]);
+                bulkEffLbls.push_back(withThr(lbl, thrBulk[t], sigEffBulk(t)));
+            }
+            drawRateVsThresholdMulti(bulkRates, typeLabels, "#Sigma E_{T} rate", "#Sigma E_{T} threshold [GeV]",
+                                     tbDir + "Rate_vs_Threshold_SumET_AlgoComparison_" + tbTag + ".pdf", "",
+                                     "Rate, " + trainBulkName + " [Hz]", sumETRateXMax(bulkRates));
+            drawRateVsEffOverlay(bulkRVE, bulkRVELbls, tbDir + "RateVsEff_SumET_AlgoComparison_" + tbTag + ".pdf", "",
+                                 kRateVsEffMinRateHz, sumet_rates_hz_[r]);
+            drawSumETTurnOnOverlay(bulkEffs, bulkEffLbls, trainBulkName + ", " + rateKHz,
+                                   tbDir + "TurnOn_SumET_AlgoComparison_" + sumet_rate_names_[r] + "_" + tbTag + ".pdf", truthDist);
+            for (auto& o : rveBulk) { delete o.hEff_vsThr; delete o.hRate_vsThr; delete o.gRate_vsEff; }
+            for (TH1F* h : bulkRates) delete h;
+            for (TH1F* h : bulkSigs)  delete h;
+        }
+        for (int t = 0; t < n_sumet_types_; ++t) {
+            delete sigHBulk[t]; delete backHWBulk[t]; delete hTurnOnNumBulk[t]; delete effBulk[t];
+        }
+        delete hTurnOnDenBulk;
+
+        mfLabels.push_back(labels[fileIt]);
+        if (!mfTruthDist) mfTruthDist = truthDist;
+        for (int t = 0; t < n_sumet_types_; ++t) {
+            mfSigH[t].push_back(sigH[t]);
+            mfBackH[t].push_back(backHW[t]);
+            mfBackRate[t].push_back(rateHists[t]);
+            mfRVE[t].push_back(rveGraphs[t]);
+            for (int r = 0; r < n_sumet_rates_; ++r) {
+                mfEff[t][r].push_back(eff[t][r]);
+                mfThr[t][r].push_back(thr[t][r]);
+                mfSigEff[t][r].push_back(sigEff(t, r));
+            }
+        }
+        // Truth H_T turn-ons at the turn-on rate: same thresholds and integrated efficiencies as above
+        if (truthJetsSig) {
+            const int r = sumet_turnon_rate_idx_;
+            TH1F* truthHTDist = detach((TH1F*)hTurnOnDenHT->Clone(("h_truthHT_" + tag).c_str()));
+            std::vector<TH1F*> effs(effHT, effHT + n_sumet_types_);
+            std::vector<std::string> lbls;
+            for (int t = 0; t < n_sumet_types_; ++t)
+                lbls.push_back(std::string(sumet_type_label_[t]) + Form(" (thr=%.1f GeV) [#varepsilon_{int}=%.3f]", thr[t][r], sigEff(t, r)));
+            drawSumETTurnOnOverlay(effs, lbls, Form("Rate = %.0f kHz", sumet_rates_hz_[r] / 1e3),
+                                   fDir + "TurnOn_SumET_AlgoComparison_vsTruthHT_" + sumet_rate_names_[r] + ".pdf",
+                                   truthHTDist, truthHTTitle.c_str());
+            if (!mfTruthHTDist) mfTruthHTDist = truthHTDist;
+            mfHasTruthHT = true;
+        }
+        for (int t = 0; t < n_sumet_types_; ++t) mfEffHT[t].push_back(effHT[t]);
+        sigF->Close(); backF->Close(); sigEmu->Close(); backEmu->Close();
+    } // file loop
+
+    // --- Multi-file overlays: one GEP sum per canvas, one curve per config label ---
+    std::string mfSignalName;
+    if (!multipleSignalProcesses && !signalFiles.empty()) {
+        mfSignalName = ProcLabelFromPath(signalFiles[0].first);
+        if (mfSignalName.empty()) mfSignalName = signalName;
+    }
+    gProcLabel = mfSignalName;
+    const std::string mDir = overlayDir + "SumET/";
+    const int refType = 0;   // gFEX JwoJ from file 0, drawn only when every file reads the same inputs
+    // Per-file sig / bkg distribution copies over one shared range
+    auto mfDistClones = [](const std::vector<TH1F*>& sigs, const std::vector<TH1F*>& backs,
+                           std::vector<TH1F*>& sigOut, std::vector<TH1F*>& backOut, const std::string& suffix) {
+        std::vector<TH1F*> all(sigs);
+        all.insert(all.end(), backs.begin(), backs.end());
+        const double xMax = sumETDistXMax(all);
+        for (TH1F* h : sigs)  sigOut.push_back(sumETDistClone(h, xMax, suffix));
+        for (TH1F* h : backs) backOut.push_back(sumETDistClone(h, xMax, suffix));
+    };
+    if (mfLabels.size() > 1) {
+        gSystem->mkdir(mDir.c_str(), true);
+        // gFEX sums do not depend on the emulator config: one sig / bkg distribution each
+        if (sameInputs)
+            for (int t = 0; t < first_gep_sumet_type_; ++t) {
+                const std::string lbl = sumet_type_label_[t];
+                const double xMaxD = sumETDistXMax({ mfSigH[t][0], mfBackH[t][0] });
+                drawOverlay(sumETDistClone(mfSigH[t][0], xMaxD, "_mfdist"), sumETDistClone(mfBackH[t][0], xMaxD, "_mfdist"),
+                            lbl, lbl + " [GeV]", mDir + sumet_type_short_[t] + ".pdf");
+            }
+        for (int t = first_gep_sumet_type_; t < n_sumet_types_; ++t) {
+            const std::string lbl = sumet_type_label_[t];
+            const std::string sh  = sumet_type_short_[t];
+            std::vector<TH1F*> sigD, backD;
+            mfDistClones(mfSigH[t], mfBackH[t], sigD, backD, "_mfdist");
+            drawOverlayMulti(sigD, backD, mfLabels, lbl, lbl + " [GeV]", mDir + sh + ".pdf", mfSignalName);
+            drawRateVsThresholdMulti(mfBackRate[t], mfLabels, lbl + " rate", lbl + " threshold [GeV]",
+                                     mDir + "Rate_vs_Threshold_" + sh + ".pdf", "", "Rate [Hz]",
+                                     sumETRateXMax(mfBackRate[t]));
+            std::vector<TGraph*>     rve     = mfRVE[t];
+            std::vector<std::string> rveLbls = mfLabels;
+            if (sameInputs) {
+                rve.insert(rve.begin(), mfRVE[refType][0]);
+                rveLbls.insert(rveLbls.begin(), sumet_type_label_[refType]);
+            }
+            drawRateVsEffOverlay(rve, rveLbls, mDir + "RateVsEff_" + sh + ".pdf", "",
+                                 kRateVsEffMinRateHz, sumet_rates_hz_[sumet_turnon_rate_idx_]);
+            {
+                const int r = sumet_turnon_rate_idx_;
+                std::vector<TH1F*> effs = mfEff[t][r];
+                std::vector<std::string> lbls;
+                for (size_t i = 0; i < mfLabels.size(); ++i)
+                    lbls.push_back(mfLabels[i] + Form(" (thr=%.1f GeV) [#varepsilon_{int}=%.3f]", mfThr[t][r][i], mfSigEff[t][r][i]));
+                if (sameInputs) {
+                    effs.insert(effs.begin(), mfEff[refType][r][0]);
+                    lbls.insert(lbls.begin(), std::string(sumet_type_label_[refType]) + Form(" (thr=%.1f GeV) [#varepsilon_{int}=%.3f]", mfThr[refType][r][0], mfSigEff[refType][r][0]));
+                }
+                drawSumETTurnOnOverlay(effs, lbls, Form("Rate = %.0f kHz", sumet_rates_hz_[r] / 1e3),
+                                       mDir + "TurnOn_" + sh + "_" + sumet_rate_names_[r] + ".pdf",
+                                       multipleSignalProcesses ? nullptr : mfTruthDist);
+            }
+            // Truth H_T twin of the turn-on above
+            if (mfHasTruthHT) {
+                const int r = sumet_turnon_rate_idx_;
+                std::vector<TH1F*> effs = mfEffHT[t];
+                std::vector<std::string> lbls;
+                for (size_t i = 0; i < mfLabels.size(); ++i)
+                    lbls.push_back(mfLabels[i] + Form(" (thr=%.1f GeV) [#varepsilon_{int}=%.3f]", mfThr[t][r][i], mfSigEff[t][r][i]));
+                if (sameInputs) {
+                    effs.insert(effs.begin(), mfEffHT[refType][0]);
+                    lbls.insert(lbls.begin(), std::string(sumet_type_label_[refType]) + Form(" (thr=%.1f GeV) [#varepsilon_{int}=%.3f]", mfThr[refType][r][0], mfSigEff[refType][r][0]));
+                }
+                drawSumETTurnOnOverlay(effs, lbls, Form("Rate = %.0f kHz", sumet_rates_hz_[r] / 1e3),
+                                       mDir + "TurnOn_" + sh + "_vsTruthHT_" + sumet_rate_names_[r] + ".pdf",
+                                       multipleSignalProcesses ? nullptr : mfTruthHTDist, truthHTTitle.c_str());
+            }
+        }
+
+        // Best GEP sum per file (Tower / Jet / Total): highest signal efficiency at the turn-on rate
+        {
+            const int r = sumet_turnon_rate_idx_;
+            std::vector<TH1F*>       bestRate, bestEff, bestSig, bestBack;
+            std::vector<TGraph*>     bestRVE;
+            std::vector<std::string> bestLbls, bestEffLbls;
+            printf("\n[SumET] Best GEP sum per config at %s:\n", sumet_rate_names_[r]);
+            for (size_t i = 0; i < mfLabels.size(); ++i) {
+                int best = first_gep_sumet_type_;
+                for (int t = first_gep_sumet_type_ + 1; t < n_sumet_types_; ++t)
+                    if (mfSigEff[t][r][i] > mfSigEff[best][r][i]) best = t;
+                const std::string lbl = mfLabels[i] + ", " + std::string(sumet_type_label_[best]).substr(4) + " (best)";   // drop "GEP "
+                bestRate.push_back(mfBackRate[best][i]);
+                bestSig.push_back(mfSigH[best][i]);
+                bestBack.push_back(mfBackH[best][i]);
+                bestRVE.push_back(mfRVE[best][i]);
+                bestEff.push_back(mfEff[best][r][i]);
+                bestLbls.push_back(lbl);
+                bestEffLbls.push_back(lbl + Form(" (thr=%.1f GeV) [#varepsilon_{int}=%.3f]", mfThr[best][r][i], mfSigEff[best][r][i]));
+                printf("  %-32s %-16s %7.1f GeV %5.1f%%\n", mfLabels[i].c_str(), sumet_type_short_[best],
+                       mfThr[best][r][i], 100.0 * mfSigEff[best][r][i]);
+            }
+            {
+                std::vector<TH1F*> sigD, backD;
+                mfDistClones(bestSig, bestBack, sigD, backD, "_bestdist");
+                drawOverlayMulti(sigD, backD, bestLbls, "Best GEP #Sigma E_{T}", "#Sigma E_{T} [GeV]",
+                                 mDir + "GEP_BestSumET.pdf", mfSignalName);
+            }
+            drawRateVsThresholdMulti(bestRate, bestLbls, "Best GEP #Sigma E_{T} rate", "#Sigma E_{T} threshold [GeV]",
+                                     mDir + "Rate_vs_Threshold_GEP_BestSumET.pdf", "", "Rate [Hz]",
+                                     sumETRateXMax(bestRate));
+            if (sameInputs) {
+                bestRVE.insert(bestRVE.begin(), mfRVE[refType][0]);
+                bestLbls.insert(bestLbls.begin(), sumet_type_label_[refType]);
+                bestEff.insert(bestEff.begin(), mfEff[refType][r][0]);
+                bestEffLbls.insert(bestEffLbls.begin(), std::string(sumet_type_label_[refType]) + Form(" (thr=%.1f GeV) [#varepsilon_{int}=%.3f]", mfThr[refType][r][0], mfSigEff[refType][r][0]));
+            }
+            drawRateVsEffOverlay(bestRVE, bestLbls, mDir + "RateVsEff_GEP_BestSumET.pdf", "",
+                                 kRateVsEffMinRateHz, sumet_rates_hz_[r]);
+            drawSumETTurnOnOverlay(bestEff, bestEffLbls, Form("Rate = %.0f kHz", sumet_rates_hz_[r] / 1e3),
+                                   mDir + "TurnOn_GEP_BestSumET_" + sumet_rate_names_[r] + ".pdf",
+                                   multipleSignalProcesses ? nullptr : mfTruthDist);
+        }
+        // Truth H_T twin of the best-GEP-sum turn-on above, same best-sum choice per file
+        if (mfHasTruthHT) {
+            const int r = sumet_turnon_rate_idx_;
+            std::vector<TH1F*> effs;
+            std::vector<std::string> lbls;
+            for (size_t i = 0; i < mfLabels.size(); ++i) {
+                int best = first_gep_sumet_type_;
+                for (int t = first_gep_sumet_type_ + 1; t < n_sumet_types_; ++t)
+                    if (mfSigEff[t][r][i] > mfSigEff[best][r][i]) best = t;
+                effs.push_back(mfEffHT[best][i]);
+                lbls.push_back(mfLabels[i] + ", " + std::string(sumet_type_label_[best]).substr(4) + " (best)"
+                               + Form(" (thr=%.1f GeV) [#varepsilon_{int}=%.3f]", mfThr[best][r][i], mfSigEff[best][r][i]));
+            }
+            if (sameInputs) {
+                effs.insert(effs.begin(), mfEffHT[refType][0]);
+                lbls.insert(lbls.begin(), std::string(sumet_type_label_[refType]) + Form(" (thr=%.1f GeV) [#varepsilon_{int}=%.3f]", mfThr[refType][r][0], mfSigEff[refType][r][0]));
+            }
+            drawSumETTurnOnOverlay(effs, lbls, Form("Rate = %.0f kHz", sumet_rates_hz_[r] / 1e3),
+                                   mDir + "TurnOn_GEP_BestSumET_vsTruthHT_" + sumet_rate_names_[r] + ".pdf",
+                                   multipleSignalProcesses ? nullptr : mfTruthHTDist, truthHTTitle.c_str());
+        }
+    }
+
+    // --- Summary: thresholds and signal efficiencies per config ---
+    for (int t = first_gep_sumet_type_; t < n_sumet_types_; ++t) {
+        printf("\n[SumET] %s: threshold / signal efficiency\n", sumet_type_short_[t]);
+        printf("  %-32s", "config");
+        for (int r = 0; r < n_sumet_rates_; ++r) printf("  %18s", sumet_rate_names_[r]);
+        printf("\n");
+        for (size_t i = 0; i < mfLabels.size(); ++i) {
+            printf("  %-32s", mfLabels[i].c_str());
+            for (int r = 0; r < n_sumet_rates_; ++r) printf("  %7.1f GeV %5.1f%%", mfThr[t][r][i], 100.0 * mfSigEff[t][r][i]);
+            printf("\n");
+        }
+    }
+    std::cout << "\n[SumET] Done. Per-file plots in " << outputDir << "sumETPlots/";
+    if (mfLabels.size() > 1) std::cout << ", overlays in " << mDir;
+    std::cout << "\n" << std::flush;
+}
+
 // -----------------------------------------------------------------------
 void metAnalysisAndRates() {
     gErrorIgnoreLevel = kError;
@@ -8222,6 +10623,10 @@ void metAnalysisAndRates() {
     // VBF H->ZZ->4nu (MET75 filter) and stau-stau LLP (500 GeV, 10 ns); PU200 only
     const std::string sigInputVBFHZZ4nu = "/data/larsonma/GEPHadronicEventReconstruction/ntuples/VBF_H_ZZ4nu_v4/mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_DAOD_NTUPLE_GEP.root";
     const std::string sigInputStauStau  = "/data/larsonma/GEPHadronicEventReconstruction/ntuples/StauStau_v4/mc21_14TeV_StauStauLLP_500_0_10ns_e8557_s4422_r16130_DAOD_NTUPLE_GEP.root";
+    // ggH -> SUEP (fully hadronic, m_D = T_D = 3 GeV), PU200 only
+    const std::string sigInputSUEP      = "/data/larsonma/GEPHadronicEventReconstruction/ntuples/SUEPs_v4/mc21_14TeV_HtoSUEP_ggH_fullhad_125_3p00_3p00_e8582_s4422_r16130_DAOD_NTUPLE_GEP.root";
+    // Z' -> ttbar (all-hadronic, flat pT)
+    const std::string sigInputZprime    = "/data/larsonma/GEPHadronicEventReconstruction/ntuples/Zprime_ttbar_allhad_flatpT_v4/mc21_14TeV_flatpT_Zprime_tthad_e8557_s4422_r16130_DAOD_NTUPLE_GEP.root";
     // Glob over the ten per-slice ntuples rather than a hadd'd combination: the merged
     // file would exceed ROOT's 100 GB TTree::fgMaxTreeSize and come out truncated.
     // ChainSource turns this into one TChain per tree (see chainSource.h).
@@ -8232,13 +10637,14 @@ void metAnalysisAndRates() {
     // compares the PU140 emulation against PU200 truth/AOD quantities.
     const std::string sigInputPU140  = "/data/larsonma/GEPHadronicEventReconstruction/ntuples_PU140/ZvvHbb_v4/mc21_14TeV_ZvvH125_bb_e8557_s4422_r16129_DAOD_NTUPLE_GEP.root";
     const std::string sigInputTtbarSemilepPU140 = "/data/larsonma/GEPHadronicEventReconstruction/ntuples_PU140/ttbar_semilep_v4/mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16129_DAOD_NTUPLE_GEP.root";
+    const std::string sigInputTtbarSemilepPU0 = "/data/larsonma/GEPHadronicEventReconstruction/ntuples_PU0/ttbar_semilep_v4/mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16128_DAOD_NTUPLE_GEP.root";
     const std::string sigInputTtbarDilepPU140   = "/data/larsonma/GEPHadronicEventReconstruction/ntuples_PU140/ttbar_dilep_v4/mc21_14TeV_ttbar_hdamp258p75_dilep_e8557_s4422_r16129_DAOD_NTUPLE_GEP.root";
     const std::string sigInputZmumuPU140 = "/data/larsonma/GEPHadronicEventReconstruction/ntuples_PU140/Zmumu_v4/mc21_14TeV_Zmumu_e8557_s4422_r16129_DAOD_NTUPLE_GEP.root";
     const std::string backInputPU140 = "/data/larsonma/GEPHadronicEventReconstruction/ntuples_PU140/QCD_Dijet_JZ*_v4/mc21_14TeV_jj_JZ*_e8557_s4422_r16129_DAOD_NTUPLE_GEP.root";
     const std::string emuDir    = met_emulation_dir_;
-    // MET emulation made from the uncalibrated WTACone jets (use_calibrated_wtacone_jets_ = false),
-    // for overlaying against the calibrated outputs in emuDir
-    const std::string emuDirNoCalib = "/data/larsonma/GEPMET/outputNTuplesDev_METv3/";
+    // MET emulation made from the uncalibrated WTACone jets (submit_met_emulation.py --uncalib),
+    // for overlaying against the calibrated outputs in emuDir. DAOD-era: /data/larsonma/GEPMET/outputNTuplesDev_METv3/
+    const std::string emuDirNoCalib = metEmulationDir(false);
 
     // The trailing _twrSF{x}_jetSF{y} tag encodes the (tower, jet) scale factors
     // applied in the totalMET sum (see makeOutputMETFileName). Compare 1,1 vs 1,0p4
@@ -8267,13 +10673,116 @@ void metAnalysisAndRates() {
         { sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt65_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
         { sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt70_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },*/
 
-        { sigInput,             emuDir + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"                },
+        //{ sigInput,             emuDir + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"                },
+        //{ sigInputTtbarSemilep, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        //{ sigInputTtbarDilep,   emuDir + "mc21_14TeV_ttbar_hdamp258p75_dilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        //{ sigInputTtbarAllhad, emuDir + "mc21_14TeV_ttbar_hdamp258p75_allhad_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        //{ sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+
+        // VBF H->ZZ->4nu baselines, PU200: GEP JwoJ 2x2 and 1x1 vs calibrated-jet Total MET
+        //{ sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt15_towerEt2_EtaSK_NoOR_twrSF0p4_jetSF1_GEPJwoJ_hardEt10_blk2x2.root" },
+        //{ sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt15_towerEt2_EtaSK_NoOR_twrSF0p5_jetSF1_GEPJwoJ_hardEt10.root"        },
+        //{ sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"                           },
+        //{ sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt0_EtaSK_OR_twrSF1_jetSF1.root"                           },
+        //{ sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_OR_twrSF1_jetSF1.root"                           },   // not yet produced
+
+        // ttbar semi lep nominal (J60, EtaSK, NoOR, TC1) tower E_T threshold scan, PU200
+        /*{ sigInputTtbarSemilep, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt0_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarSemilep, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt1_EtaSK_NoOR_twrSF1_jetSF1.root" },
         { sigInputTtbarSemilep, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
-        { sigInputTtbarDilep,   emuDir + "mc21_14TeV_ttbar_hdamp258p75_dilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { sigInputTtbarAllhad, emuDir + "mc21_14TeV_ttbar_hdamp258p75_allhad_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        { sigInputTtbarSemilep, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt3_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarSemilep, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt4_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarSemilep, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt5_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarSemilep, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt6_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarSemilep, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt8_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarSemilep, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt10_EtaSK_NoOR_twrSF1_jetSF1.root" },*/
+
+        // ttbar semilep PU 0 
+        /*{ sigInputTtbarSemilepPU0, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16128_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarSemilepPU0, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16128_N_Towers_4096_jetEt0_towerEt2_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarSemilepPU0, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16128_N_Towers_4096_jetEt60_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarSemilepPU0, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16128_N_Towers_4096_jetEt60_towerEt2_NoSK_NoOR_twrSF1_jetSF1.root" },*/
+
         //{ sigInputStauStau,  emuDir + "mc21_14TeV_StauStauLLP_500_0_10ns_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
         //{ sigInputZmumu,  emuDir + "mc21_14TeV_Zmumu_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },*/
+
+        // ggH -> SUEP SumET study (run_sumet_path_ = true), PU200, OR, twrSF1: EtaSK vs NoSK
+        /*{ sigInputSUEP, emuDir + "mc21_14TeV_HtoSUEP_ggH_fullhad_125_3p00_3p00_e8582_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_EtaSK_OR_twrSF1_jetSF1.root"  },
+        { sigInputSUEP, emuDir + "mc21_14TeV_HtoSUEP_ggH_fullhad_125_3p00_3p00_e8582_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_OR_twrSF1_jetSF1.root"   },
+        { sigInputSUEP, emuDir + "mc21_14TeV_HtoSUEP_ggH_fullhad_125_3p00_3p00_e8582_s4422_r16130_N_Towers_4096_jetEt0_towerEt2_NoSK_OR_twrSF1_jetSF1.root"   },
+        { sigInputSUEP, emuDir + "mc21_14TeV_HtoSUEP_ggH_fullhad_125_3p00_3p00_e8582_s4422_r16130_N_Towers_4096_jetEt0_towerEt2_EtaSK_OR_twrSF1_jetSF1.root"  },
+        { sigInputSUEP, emuDir + "mc21_14TeV_HtoSUEP_ggH_fullhad_125_3p00_3p00_e8582_s4422_r16130_N_Towers_4096_jetEt40_towerEt2_NoSK_OR_twrSF1_jetSF1.root"  },
+        { sigInputSUEP, emuDir + "mc21_14TeV_HtoSUEP_ggH_fullhad_125_3p00_3p00_e8582_s4422_r16130_N_Towers_4096_jetEt40_towerEt2_EtaSK_OR_twrSF1_jetSF1.root" },*/
+
+        // ggH -> SUEP nominal SumET (run_sumet_path_ = true), PU200: J60 T2 EtaSK NoOR (day-0 J0 T0 NoSK NoOR commented)
+        //{ sigInputSUEP, emuDir + "mc21_14TeV_HtoSUEP_ggH_fullhad_125_3p00_3p00_e8582_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        //{ sigInputSUEP, emuDir + "mc21_14TeV_HtoSUEP_ggH_fullhad_125_3p00_3p00_e8582_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root"   },
+
+        // Z' -> ttbar nominal SumET (run_sumet_path_ = true), PU200: J60 T2 NoOR, NoSK until the EtaSK resubmission lands
+        //{ sigInputZprime, emuDir + "mc21_14TeV_flatpT_Zprime_tthad_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        //{ sigInputTtbarAllhad, emuDir + "mc21_14TeV_ttbar_hdamp258p75_allhad_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_NoSK_NoOR_twrSF1_jetSF1.root" },
+
+        // GEP-only (v42/v43) PU200: nominal (J60 T2 EtaSK NoOR) vs day-0 MET (J0 T0 NoSK NoOR), twrSF1 jetSF1
+        /*{ sigInput,             emuDir + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"                },
+        { sigInput,             emuDir + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root"                  },
+        { sigInputTtbarAllhad,  emuDir + "mc21_14TeV_ttbar_hdamp258p75_allhad_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"  },
+        { sigInputTtbarAllhad,  emuDir + "mc21_14TeV_ttbar_hdamp258p75_allhad_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root"    },
+        { sigInputTtbarSemilep, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarSemilep, emuDir + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root"   },
+        { sigInputTtbarDilep,   emuDir + "mc21_14TeV_ttbar_hdamp258p75_dilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        { sigInputTtbarDilep,   emuDir + "mc21_14TeV_ttbar_hdamp258p75_dilep_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root"     },*/
+        //{ sigInputVBFHZZ4nu,    emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"             },
+        //{ sigInputVBFHZZ4nu,    emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root"               },
+
+        // VBF H->ZZ->4nu calibrated jet E_T threshold scan, PU200: T2 EtaSK NoOR twrSF1 jetSF1 (12082026)
+        //{ sigInputVBFHZZ4nu,    emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"              },
+        //{ sigInputVBFHZZ4nu,    emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt30_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"             },
+        //{ sigInputVBFHZZ4nu,    emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt35_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"             },
+        //{ sigInputVBFHZZ4nu,  emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt40_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"             },   // not yet produced (signal-only submission)
+        //{ sigInputVBFHZZ4nu,    emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt45_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"             },
+        //{ sigInputVBFHZZ4nu,    emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"             },
+        //{ sigInputVBFHZZ4nu,    emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt55_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"             },
+        //{ sigInputVBFHZZ4nu,    emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"             },
+
+        // Calibrated vs uncalibrated jets, PU200 (12162026): Day-0 = J0 T0 NoSK NoOR; derived = T2 EtaSK NoOR,
+        // J15 uncalibrated / J60 calibrated. One process per run: one set of four + its signalName and overlayDir.
+        // VBF H->ZZ->4nu
+        { sigInputVBFHZZ4nu,    emuDirNoCalib + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputVBFHZZ4nu,    emuDir        + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputVBFHZZ4nu,    emuDirNoCalib + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt15_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputVBFHZZ4nu,    emuDir        + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        // ZvvHbb
+        /*{ sigInput,             emuDirNoCalib + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInput,             emuDir        + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInput,             emuDirNoCalib + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt15_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInput,             emuDir        + "mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },*/
+        // ttbar semilep
+        /*{ sigInputTtbarSemilep, emuDirNoCalib + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarSemilep, emuDir        + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarSemilep, emuDirNoCalib + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt15_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarSemilep, emuDir        + "mc21_14TeV_ttbar_hdamp258p75_semilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },*/
+        // ttbar dilep
+        /*{ sigInputTtbarDilep,   emuDirNoCalib + "mc21_14TeV_ttbar_hdamp258p75_dilep_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarDilep,   emuDir        + "mc21_14TeV_ttbar_hdamp258p75_dilep_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarDilep,   emuDirNoCalib + "mc21_14TeV_ttbar_hdamp258p75_dilep_e8557_s4422_r16130_N_Towers_4096_jetEt15_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarDilep,   emuDir        + "mc21_14TeV_ttbar_hdamp258p75_dilep_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },*/
+        // ttbar allhad
+        /*{ sigInputTtbarAllhad,  emuDirNoCalib + "mc21_14TeV_ttbar_hdamp258p75_allhad_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarAllhad,  emuDir        + "mc21_14TeV_ttbar_hdamp258p75_allhad_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarAllhad,  emuDirNoCalib + "mc21_14TeV_ttbar_hdamp258p75_allhad_e8557_s4422_r16130_N_Towers_4096_jetEt15_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { sigInputTtbarAllhad,  emuDir        + "mc21_14TeV_ttbar_hdamp258p75_allhad_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },*/
+
+        // VBF H->ZZ->4nu day-0 Tower MET vs nominal Total MET, PU200 (12162026): J0 T0 NoSK NoOR vs J60 T2 EtaSK NoOR.
+        // Tower MET has no jets in it, so the calibrated-dir day-0 file serves; metTypePerFile below picks the types.
+        // The calibrated vs uncalibrated block makes the same overlay (metTypePerFile there).
+        //{ sigInputVBFHZZ4nu,    emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root"  },
+        //{ sigInputVBFHZZ4nu,    emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+
+        //{ sigInputVBFHZZ4nuPU140, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16129_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        //{ sigInputVBFHZZ4nu, emuDir + "mc21_14TeV_VBFH125_ZZ4nu_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+
+        //{ sigInputZmumuPU140,  emuDir + "mc21_14TeV_Zmumu_e8557_s4422_r16129_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        //{ sigInputZmumu,  emuDir + "mc21_14TeV_Zmumu_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
 
 
 
@@ -8296,11 +10805,84 @@ void metAnalysisAndRates() {
         { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt70_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },*/
 
 
-        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
-        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+
+        // VBF H->ZZ->4nu baselines — parallel to the signal block
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt15_towerEt2_EtaSK_NoOR_twrSF0p4_jetSF1_GEPJwoJ_hardEt10_blk2x2.root" },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt15_towerEt2_EtaSK_NoOR_twrSF0p5_jetSF1_GEPJwoJ_hardEt10.root"        },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"                           },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt0_EtaSK_OR_twrSF1_jetSF1.root"                           },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_OR_twrSF1_jetSF1.root"                           },   // not yet produced
+
+        // VBF H->ZZ->4nu nominal tower E_T threshold scan — parallel to the signal block
+        /*{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt0_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt1_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt3_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt4_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt5_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt6_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt8_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt10_EtaSK_NoOR_twrSF1_jetSF1.root" },*/
+
+        /*{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt2_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_NoSK_NoOR_twrSF1_jetSF1.root" },*/
+
+        // ggH -> SUEP SumET study — parallel to the signal block
+        /*{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_EtaSK_OR_twrSF1_jetSF1.root"  },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_OR_twrSF1_jetSF1.root"   },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt2_NoSK_OR_twrSF1_jetSF1.root"   },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt2_EtaSK_OR_twrSF1_jetSF1.root"  },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt40_towerEt2_NoSK_OR_twrSF1_jetSF1.root"  },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt40_towerEt2_EtaSK_OR_twrSF1_jetSF1.root" },*/
+
+        // ggH -> SUEP nominal SumET — parallel to the signal block
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root"   },
+
+        // Z' -> ttbar nominal SumET — parallel to the signal block
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_NoSK_NoOR_twrSF1_jetSF1.root" },
+
+        // GEP-only nominal vs day-0 MET — parallel to the signal block (one nominal/day-0 pair per process)
+        /*{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root"   },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root"   },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root"   },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root"   },*/
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root"   },
+
+        // VBF H->ZZ->4nu calibrated jet E_T threshold scan — parallel to the signal block (12082026)
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"  },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt30_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt35_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        //{ backInput,    emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt40_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },   // exists; uncomment with the VBF line
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt45_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt50_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt55_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+
+        // Calibrated vs uncalibrated jets, Day-0 and derived thresholds — parallel to the signal block (12162026)
+        { backInput,      emuDirNoCalib + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir        + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDirNoCalib + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt15_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        { backInput,      emuDir        + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+        // VBF H->ZZ->4nu day-0 Tower MET vs nominal Total MET — parallel to the signal block (12162026)
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt0_NoSK_NoOR_twrSF1_jetSF1.root"  },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root" },
+
+        //{ backInputPU140,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16129_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
+        //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
         //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
         //{ backInput,      emuDir + "mc21_14TeV_jj_JZ_e8557_s4422_r16130_N_Towers_4096_jetEt60_towerEt2_EtaSK_NoOR_twrSF1_jetSF1.root"   },
 
@@ -8328,13 +10910,86 @@ void metAnalysisAndRates() {
 
         
 
-        "Nominal_ZvvHbb",
-        "Nominal_ttsemilep",
-        "Nominal_ttdilep",
-        "Nominal_tthad",
-        "Nominal_HZZ4nu",
+        //"ZvvHbb",
+        //"tt_semilep",
+        //"tt_dilep",
+        //"tt_had",
+        //"H_ZZ_4nu",
+
+        // VBF H->ZZ->4nu baselines block above
+        //"JwoJ_2x2_SoftCoeff0.4_HardThr10",
+        //"HardSoftSplit_SoftCoeff0.5_HardThr10",
+        //"Nominal_J60_T2",
+        //"J60_T0_OR_TC1",
+        //"J60_T2_OR_TC1",
+
+        // VBF H->ZZ->4nu nominal tower E_T threshold scan block above
+        /*"ttbar_semilep_Nominal_T0",
+        "ttbar_semilep_Nominal_T1",
+        "ttbar_semilep_Nominal_T2",
+        "ttbar_semilep_Nominal_T3",
+        "ttbar_semilep_Nominal_T4",
+        "ttbar_semilep_Nominal_T5",
+        "ttbar_semilep_Nominal_T6",
+        "ttbar_semilep_Nominal_T8",
+        "ttbar_semilep_Nominal_T10",*/
+
+        //"ttbar_semilep_PU0_JZ0_PU200_T0_J0",
+        //"ttbar_semilep_PU0_JZ0_PU200_T2_J0",
+        //"ttbar_semilep_PU0_JZ0_PU200_T0_J60",
+        //"ttbar_semilep_PU0_JZ0_PU200_T2_J60"
+
+        // ggH -> SUEP SumET study block above
+        /*"EtaSK_J0_T0",
+        "NoSK_J0_T0",
+        "NoSK_J0_T2",
+        "EtaSK_J0_T2",
+        "NoSK_J40_T2",
+        "EtaSK_J40_T2",*/
+
+        // ggH -> SUEP nominal SumET block above
+        //"SUEP_Nominal",
+        //"SUEP_Day0",
+
+        // Z' -> ttbar nominal SumET block above
+        //"ttbar_Nominal_NoSK",
+
+        // GEP-only nominal vs day-0 MET block above
+        /*"ZvvHbb_Nominal",
+        "ZvvHbb_Day0",
+        "tt_had_Nominal",
+        "tt_had_Day0",
+        "tt_semilep_Nominal",
+        "tt_semilep_Day0",
+        "tt_dilep_Nominal",
+        "tt_dilep_Day0",*/
+        //"H_ZZ_4nu_Nominal",
+        //"H_ZZ_4nu_Day0",
+        // VBF H->ZZ->4nu calibrated jet E_T threshold scan block above (12082026)
+        //"J0_T2_EtaSK_NoOR",
+        //"J30_T2_EtaSK_NoOR",
+        //"J35_T2_EtaSK_NoOR",
+        //"J40_T2_EtaSK_NoOR",   // VBF output not yet produced
+        //"J45_T2_EtaSK_NoOR",
+        //"J50_T2_EtaSK_NoOR",
+        //"J55_T2_EtaSK_NoOR",
+        //"J60_T2_EtaSK_NoOR",
+        // Calibrated vs uncalibrated jets block above (12162026)
+        "Day0_Uncalib",
+        "Day0_Calib",
+        "J15_T2_EtaSK_NoOR_Uncalib",
+        "J60_T2_EtaSK_NoOR_Calib",
+        // VBF H->ZZ->4nu day-0 Tower MET vs nominal Total MET block above (12162026)
+        //"Day0_NoSK",
+        //"J60_T2_EtaSK_NoOR",
+
+        //"H_ZZ_4nu_PU140",
+        //"H_ZZ_4nu_PU200",
         /*"Nominal_StauStau",
         "Nominal_Zmumu",*/
+
+        //"Zmumu_PU140",
+        //"Zmumu_PU200"
 
         /*"J40_T2_OR_TC0.3_Calib",
         "J45_T2_OR_TC0.3_Calib",
@@ -8407,26 +11062,42 @@ void metAnalysisAndRates() {
         //"OR_TC0.4_JC1",
     };
 
-    std::string signalName = "Z #rightarrow #nu#bar{#nu}, H #rightarrow b#bar{b}";   // OR x coefficient block above — one process
+    // One MET type + legend label per file (parallel to labels) -> RateVsEff_/TurnOn_80kHz_<types>_multi.pdf.
+    // Types "JetMET", "TowerMET", "TotalMET"; "" leaves that file out; leave empty for every other block.
+    std::vector<std::pair<std::string, std::string>> metTypePerFile = {
+        // Calibrated vs uncalibrated jets block above: day-0 Tower MET (same in both Day0 files) vs nominal Total MET
+        { "TowerMET", "Day-0 Tower MET"     },   // Day0_Uncalib
+        { "",         ""                    },   // Day0_Calib
+        { "",         ""                    },   // J15_T2_EtaSK_NoOR_Uncalib
+        { "TotalMET", "Total MET (T2, J60)" },   // J60_T2_EtaSK_NoOR_Calib
+        // VBF H->ZZ->4nu day-0 Tower MET vs nominal Total MET block above
+        //{ "TowerMET", "Day-0 Tower MET"     },
+        //{ "TotalMET", "Total MET (T2, J60)" },
+    };
+
+    //std::string signalName = "Z #rightarrow #nu#bar{#nu}, H #rightarrow b#bar{b}";   // OR x coefficient block above — one process
     //std::string signalName = "";   // "Ideal scenario" block above — three processes, no single name
     //std::string signalName = "Z #rightarrow #nu#bar{#nu}, H #rightarrow b#bar{b}";   // PU140 vs PU200 nominal block above
     //std::string signalName = "Z #rightarrow mumu";        // Z->mumu OR comparison block above
     //std::string signalName = "t#bar{t} semileptonic decay";   // ttbar semilep coefficient block above
     //std::string signalName = "t#bar{t} dileptonic decay";     // ttbar dilep coefficient block above
     //std::string signalName = "t#bar{t} all-hadronic decay";                       // ttbar allhad
-    //std::string signalName = "VBF H #rightarrow ZZ #rightarrow 4#nu";            // VBF H->ZZ->4nu
+    std::string signalName = "VBF H #rightarrow ZZ #rightarrow 4#nu";            // VBF H->ZZ->4nu
     //std::string signalName = "#tilde{#tau}#tilde{#tau} LLP, 500 GeV, 10 ns";     // stau-stau LLP
+    //std::string signalName = "ggF H #rightarrow SUEP";      // ggF H -> SUEP
+    //std::string signalName = "Z' #rightarrow t#bar{t} [had]";   // Z' -> ttbar
+    //std::string signalName = "";   // GEP-only nominal vs day-0 block above — five processes, no single name
 
     // Per-file process label (parallel to signalFiles/labels). Only used for samples that
     // ProcLabelFromPath does not recognise; falls back to signalName for any unset entry.
     std::vector<std::string> signalNames = {
-        "Z #rightarrow #nu#bar{#nu}, H #rightarrow b#bar{b}",
+        /*"Z #rightarrow #nu#bar{#nu}, H #rightarrow b#bar{b}",
         "t#bar{t} semileptonic decay",
         "t#bar{t} dileptonic decay",
-        "t#bar{t} all-hadronic decay",
-        "VBF H #rightarrow ZZ #rightarrow 4#nu",
-        "#tilde{#tau}#tilde{#tau} LLP, 500 GeV, 10 ns",
-        "Z #rightarrow mumu",
+        "t#bar{t} all-hadronic decay",*/
+        //"VBF H #rightarrow ZZ #rightarrow 4#nu",
+        //"#tilde{#tau}#tilde{#tau} LLP, 500 GeV, 10 ns",
+        //"Z #rightarrow mumu",
     };
     std::string outputDir  = "metAnalysisPlots/";
     //std::string overlayDir = "multiFileOverlay_MET_CoeffComparison_ZvvHbb_PU140/";
@@ -8446,7 +11117,21 @@ void metAnalysisAndRates() {
     //std::string overlayDir = "multiFileOverlay_MET_GEPJwoJ_HardThresholdScan_ZvvHbb_PU200_Scan2/";
     //std::string overlayDir = "multiFileOverlay_MET_CalibJets_J0J15_T0T2_ORxCoeff_ZvvHbb_PU140/";   // JES-calibrated jets full scan
     //std::string overlayDir = "multiFileOverlay_MET_CalibVsNoCalib_J0T2_J15T2_NoOR_TC1_ZvvHbb_PU140/";   // Calib vs NoCalib block above
-    std::string overlayDir = "multiFileOverlay_MET_NewSamples_JetEtScan_VBF_H_Nominal_PU200/";   // calibrated jet E_T threshold scan above
+    //std::string overlayDir = "multiFileOverlay_MET_NewSamples_AllSignals_PU200/";   // calibrated jet E_T threshold scan above
+    //std::string overlayDir = "multiFileOverlay_MET_GEPJwoJ_vs_TotalMET_VBFHZZ4nu_PU200/";   // VBF H->ZZ->4nu baselines block above
+    //std::string overlayDir = "multiFileOverlay_MET_Nominal_TowerEtScan_ttbar_semilep_PU200/";   // VBF H->ZZ->4nu tower E_T threshold scan block above
+    //std::string overlayDir = "multiFileOverlay_SumET_SUEP_PU200_OR/";   // ggH -> SUEP SumET study block above (plots land in <overlayDir>SumET/)
+    //std::string overlayDir = "multiFileOverlay_SumET_SUEP_Nominal_PU200/";   // ggH -> SUEP nominal SumET block above (plots land in <overlayDir>SumET/)
+    //std::string overlayDir = "multiFileOverlay_SumET_ttbar_Nominal_NoSK_PU200/";   // Z' -> ttbar nominal SumET block above (plots land in <overlayDir>SumET/)
+    //std::string overlayDir = "multiFileOverlay_MET_GEPOnly_Nominal_H_ZZ_4nu_PU200_METSign/";   // GEP-only nominal vs day-0 block above
+    //std::string overlayDir = "multiFileOverlay_MET_JetEtScan_T2_EtaSK_NoOR_H_ZZ_4nu_PU200/";   // VBF H->ZZ->4nu jet E_T threshold scan block above
+    // Calibrated vs uncalibrated jets block above, one per process
+    std::string overlayDir = "multiFileOverlay_MET_CalibVsUncalib_Day0_Derived_H_ZZ_4nu_PU200/";
+    //std::string overlayDir = "multiFileOverlay_MET_CalibVsUncalib_Day0_Derived_ZvvHbb_PU200/";
+    //std::string overlayDir = "multiFileOverlay_MET_CalibVsUncalib_Day0_Derived_tt_semilep_PU200/";
+    //std::string overlayDir = "multiFileOverlay_MET_CalibVsUncalib_Day0_Derived_tt_dilep_PU200/";
+    //std::string overlayDir = "multiFileOverlay_MET_CalibVsUncalib_Day0_Derived_tt_had_PU200/";
+    //std::string overlayDir = "multiFileOverlay_MET_Day0TowerMET_vs_NominalTotalMET_H_ZZ_4nu_PU200/";   // day-0 Tower vs nominal Total block above
 
     //mc21_14TeV_ZvvH125_bb_e8557_s4422_r16130_N_Towers_4096_jetEt0_towerEt2_EtaSK_NoOR_twrSF0p4_jetSF1_GEPJwoJ_hardEt10.root
     //std::string overlayDir = "multiFileOverlay_MET_RateVsPileup_ZmumuPUComparison/";   // rate vs mu study above
@@ -8481,7 +11166,21 @@ void metAnalysisAndRates() {
         overlayDir = withJZ0Suffix(overlayDir);
     }
 
+    // mc23 (use_mc23_, mc23Samples.h): the same pairs from the mc23 production, plots in <dir>_mc23/
+    if (use_mc23_) {
+        for (auto* files : { &signalFiles, &backgroundFiles })
+            for (auto& f : *files) f = mc23FilePair(f, !use_unmerged_inputs_);
+        for (std::string* dir : { &outputDir, &overlayDir }) {
+            if (!dir->empty() && dir->back() == '/') dir->pop_back();
+            *dir += "_mc23/";
+        }
+    }
+
     gSystem->mkdir(outputDir.c_str(), true);
 
-    analyze_files(signalFiles, backgroundFiles, labels, outputDir, signalName, overlayDir, signalNames);
+    if (run_sumet_path_) {
+        analyze_sumet_files(signalFiles, backgroundFiles, labels, outputDir, signalName, overlayDir, signalNames);
+        return;
+    }
+    analyze_files(signalFiles, backgroundFiles, labels, outputDir, signalName, overlayDir, signalNames, metTypePerFile);
 }
